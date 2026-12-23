@@ -16,7 +16,7 @@ use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, claude, endpoint, guest, tts, wake};
+use wayfinder::{audio, capture, claude, endpoint, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -50,8 +50,6 @@ Usage:
   wayfinder-cli setup                   what this PC needs (programs, models) for its graphics card
   wayfinder-cli setup --yes             download it, check each file's SHA-256 and set the paths;
                                         or name the downloads: wayfinder-cli setup whisper-turbo
-  wayfinder-cli vm status               wait for the Wayfinder agent in each VM and show what it sees
-  wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
   wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
                                         it when asked (it is not shown), or copy it first
   wayfinder-cli cloud key \"<model>\"   save the key of that model's OpenAI-compatible endpoint
@@ -80,7 +78,6 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
-    wayfinder::dpi_aware();
     if let Err(e) = run(std::env::args().skip(1).collect()) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -190,7 +187,6 @@ fn run(raw: Vec<String>) -> Result<()> {
             }
             let mut assistant = assistant(config_path, &args)?;
             let window = target(&args)?;
-            wait_for_guest(&assistant, &window);
             let outcome = assistant.do_typed(&task, window, &Flags::default());
             report(outcome, assistant)
         }
@@ -269,19 +265,6 @@ fn run(raw: Vec<String>) -> Result<()> {
             );
             Ok(())
         }
-        "vm" => match args.positional.first().map(String::as_str) {
-            Some("status") => cmd_vm_status(),
-            Some("register") => {
-                guest::register()?;
-                println!(
-                    "Registered \"{}\" ({}): this PC's VMs can now reach Wayfinder.",
-                    guest::SERVICE_NAME,
-                    guest::guid_text(&guest::SERVICE)
-                );
-                Ok(())
-            }
-            _ => bail!("vm needs status or register\n\n{USAGE}"),
-        },
         "cloud" => {
             let config = Config::load(&config_path)?;
             match args.positional.first().map(String::as_str) {
@@ -563,26 +546,12 @@ fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
     } else {
         None
     };
-    let vm = config.vm.enabled;
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.sight = args.sight;
     if let Some(model) = &args.model {
         assistant.use_model(model)?;
     }
-    if vm {
-        assistant.vms = Some(std::sync::Arc::new(guest::Hub::start(guest::loopback())?));
-    }
     Ok(assistant)
-}
-
-/// A VM's window needs its guest agent, which connects within a few seconds of the hub starting.
-fn wait_for_guest(assistant: &Assistant, window: &uia::ForegroundWindow) {
-    if let Some(hub) = &assistant.vms
-        && guest::is_vm_window(window)
-    {
-        info!("waiting for the Wayfinder agent in the VM");
-        hub.wait(Duration::from_secs(6));
-    }
 }
 
 fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result<()> {
@@ -831,6 +800,10 @@ fn cmd_setup(config_path: &std::path::Path, args: &Args) -> Result<()> {
         println!("Run `wayfinder-cli setup --yes` to download it, or name the ids to download.");
         return Ok(());
     }
+    // The catalogue is still the Windows builds; it goes away in phase 4 (docs/LINUX.md).
+    if !downloads.is_empty() {
+        return wayfinder::platform::not_yet("setup");
+    }
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut got = Vec::new();
     for d in downloads {
@@ -855,59 +828,9 @@ fn cmd_setup(config_path: &std::path::Path, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn cmd_vm_status() -> Result<()> {
-    println!(
-        "Service {}: {}",
-        guest::guid_text(&guest::SERVICE),
-        if guest::is_registered() {
-            "registered on this PC"
-        } else {
-            "not registered on this PC (wayfinder-cli vm register, as administrator)"
-        }
-    );
-    let hub = guest::Hub::start(guest::loopback())?;
-    println!("Waiting up to 10 s for the agent in each VM…");
-    if hub.wait(Duration::from_secs(10)).is_empty() {
-        println!("No agent connected: is wayfinder-guest.exe running inside the VM?");
-        return Ok(());
-    }
-    std::thread::sleep(Duration::from_secs(1)); // the others
-    for link in hub.links() {
-        let started = Instant::now();
-        match link.ask(&guest::Request::Front) {
-            Ok(guest::Reply::Front { window, screen }) => {
-                println!(
-                    "{} (VM {}): screen {}×{}, front window \"{}\" ({}), in {} ms",
-                    link.computer,
-                    guest::guid_text(&link.vm),
-                    screen.width(),
-                    screen.height(),
-                    window.title,
-                    window.app,
-                    started.elapsed().as_millis()
-                );
-                match link.ask(&guest::Request::Snapshot {
-                    window: window.hwnd,
-                    max: teach::MAX_ELEMENTS,
-                }) {
-                    Ok(guest::Reply::Snapshot {
-                        elements, took_ms, ..
-                    }) => println!("  {} controls read in {took_ms} ms", elements.len()),
-                    Ok(other) => println!("  unexpected answer: {other:?}"),
-                    Err(e) => println!("  could not read its controls: {e:#}"),
-                }
-            }
-            Ok(other) => println!("{}: unexpected answer: {other:?}", link.computer),
-            Err(e) => println!("{}: {e:#}", link.computer),
-        }
-    }
-    Ok(())
-}
-
 fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
     let mut assistant = assistant(config_path, args)?;
     let window = target(args)?;
-    wait_for_guest(&assistant, &window);
     let outcome = assistant.answer(request, window, &Flags::default());
     report(outcome, assistant)
 }

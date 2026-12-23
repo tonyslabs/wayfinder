@@ -234,7 +234,7 @@ fn pair(new: &[Value], old: &[Value]) -> Vec<Option<usize>> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Saved {
     /// Something only read when Wayfinder starts changed (the hotkeys, the names, the
-    /// microphone, the VMs, the menu's language).
+    /// microphone, the menu's language).
     pub restart: bool,
     /// The caption's look changed: the running app shows the new one.
     pub caption: bool,
@@ -280,7 +280,6 @@ pub fn save(config_path: &Path, changes: &Changes) -> Result<Saved> {
             || old.do_hotkey != new.do_hotkey
             || old.wake != new.wake
             || old.microphone != new.microphone
-            || old.vm != new.vm
             || old.name != new.name
             || old.ui_language != new.ui_language
             || old_state.wake_off != new_state.wake_off

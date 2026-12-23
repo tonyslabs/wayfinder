@@ -1,10 +1,10 @@
-//! Wayfinder: a local voice agent for the Windows desktop.
+//! Wayfinder: a voice agent for the Linux desktop (X11).
 //!
 //! Two programs share this library:
-//! - `wayfinder.exe`, the resident app: tray icon, hotkey, voice ([`app`]);
-//! - `wayfinder-cli.exe`, the same pipeline driven from a terminal, for testing and measuring;
-//! - `wayfinder-guest.exe`, which runs inside a Hyper-V VM so Wayfinder can read and use the VM's
-//!   windows ([`guest`]).
+//! - `wayfinder`, the resident app: tray icon, hotkey, voice ([`app`]);
+//! - `wayfinder-cli`, the same pipeline driven from a terminal, for testing and measuring.
+//!
+//! What touches the desktop is in [`platform`].
 
 pub mod act;
 pub mod agent;
@@ -21,15 +21,14 @@ pub mod config;
 pub mod conversation;
 pub mod endpoint;
 pub mod glass;
-pub mod guest;
 pub mod icon;
-pub mod install;
 pub mod intent;
 pub mod journal;
 pub mod lessons;
 pub mod logged;
 pub mod media;
 pub mod overlay;
+pub mod platform;
 pub mod preferences;
 pub mod screen;
 pub mod servers;
@@ -46,14 +45,3 @@ pub mod tts;
 pub mod uia;
 pub mod voice;
 pub mod wake;
-
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
-
-/// Physical pixels everywhere: UI Automation rectangles, screenshots and the overlay agree.
-pub fn dpi_aware() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-}

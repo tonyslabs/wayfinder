@@ -1,46 +1,28 @@
 //! The two model servers, `llama-server` and `whisper-server`, as child processes.
 //!
 //! They stay loaded between requests so answers are fast, and stop after `idle_unload_minutes`
-//! without use to give the VRAM and RAM back. Both run inside a Windows job object that is
-//! closed when Wayfinder exits, so they can never outlive it, even after a crash.
+//! without use to give the VRAM and RAM back. The kernel kills them
+//! when Wayfinder ends, so they never outlive it, even after a crash.
 //!
 //! They receive screenshots and what the microphone hears, so a port already in use is looked at
 //! first: a server of the same program (another Wayfinder's, or one started by hand) is used as it
 //! is, for as long as it is there, and anything else is an error.
 
 use std::fs::File;
-use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
 use ureq::config::ConfigBuilder;
 use ureq::typestate::AgentScope;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR, WAIT_TIMEOUT};
-use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
-};
-use windows::Win32::Networking::WinSock::AF_INET;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
-};
-use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::core::PCWSTR;
 
 use crate::config::{Config, FlashAttention, ModelChoice, data_dir};
+use crate::platform::process::{self, listener, parent};
 use crate::uia;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A running server, for another thread to know whether to go on waiting for it.
@@ -49,7 +31,7 @@ pub struct Running {
     pid: u32,
     port: u16,
     /// `None` for a server this Wayfinder did not start, which runs while it has the port.
-    process: Option<Arc<OwnedHandle>>,
+    process: Option<process::Handle>,
     /// When it was started, until it is known to have loaded.
     pub loading_since: Option<Instant>,
 }
@@ -64,7 +46,7 @@ impl Running {
         Ok(Self {
             pid: child.id(),
             port,
-            process: Some(Arc::new(child.as_handle().try_clone_to_owned()?)),
+            process: Some(process::Handle::open(child.id())?),
             loading_since,
         })
     }
@@ -82,10 +64,7 @@ impl Running {
     /// Whether it has not ended.
     pub fn still(&self) -> bool {
         match &self.process {
-            Some(process) => {
-                let waited = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) };
-                waited == WAIT_TIMEOUT
-            }
+            Some(process) => process.running(),
             None => listener(self.port) == Some(self.pid),
         }
     }
@@ -287,17 +266,16 @@ impl Server {
         let log_dir = data_dir()?.join("logs");
         std::fs::create_dir_all(&log_dir)?;
         let log = File::create(log_dir.join(format!("{}.log", self.name)))?;
-        let child = Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        command
             .args(&self.args)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW)
+            .stderr(log);
+        process::end_with_us(&mut command);
+        let child = command
             .spawn()
             .with_context(|| format!("starting {}", self.exe.display()))?;
-        if let Err(e) = job().and_then(|job| assign(job, &child)) {
-            warn!("{} is not tied to Wayfinder's lifetime: {e:#}", self.name);
-        }
         self.child = Some(child);
         self.loading_since = Some(Instant::now());
         info!("{} starting", self.name);
@@ -413,64 +391,8 @@ fn healthy(base: &str, path: &str) -> bool {
 /// Whether both paths are the same file, however they are written.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        (Ok(a), Ok(b)) => a == b,
         _ => false,
-    }
-}
-
-/// The process that answers on `port` of 127.0.0.1, from Windows' table of listening ports, which
-/// any program may read.
-fn listener(port: u16) -> Option<u32> {
-    // A count, then that many rows. Rows can be added between asking for its size and reading it.
-    let mut table: Vec<u32> = Vec::new();
-    for _ in 0..4 {
-        let mut size = (table.len() * size_of::<u32>()) as u32;
-        let status = unsafe {
-            GetExtendedTcpTable(
-                Some(table.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                u32::from(AF_INET.0),
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            )
-        };
-        if status == NO_ERROR.0 {
-            break;
-        }
-        table = vec![0; (size as usize).div_ceil(size_of::<u32>()) + 64];
-    }
-    // Each row (MIB_TCPROW_OWNER_PID): state, address, port, the other end's address and port, and
-    // the process. Addresses and ports are in network order. A program on this address answers
-    // before one on all of them.
-    const HERE: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
-    let (count, rows) = table.split_first()?;
-    let (rows, _) = rows.as_chunks::<6>();
-    rows.iter()
-        .take(*count as usize)
-        .filter(|[_, address, at, ..]| {
-            u16::from_be(*at as u16) == port && (*address == HERE || *address == 0)
-        })
-        .max_by_key(|[_, address, ..]| *address == HERE)
-        .map(|[.., pid]| *pid)
-}
-
-/// The process that started process `pid`.
-fn parent(pid: u32) -> Option<u32> {
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut more = Process32FirstW(all, &mut entry).is_ok();
-        while more && entry.th32ProcessID != pid {
-            more = Process32NextW(all, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(all);
-        more.then_some(entry.th32ParentProcessID)
     }
 }
 
@@ -579,36 +501,6 @@ fn idle_limit(config: &Config) -> Option<Duration> {
     }
 }
 
-/// One job object for the whole process: closing its last handle (when Wayfinder exits, for
-/// any reason) kills every process assigned to it.
-fn job() -> Result<HANDLE> {
-    static JOB: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
-    let cell = JOB.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap();
-    if let Some(raw) = *guard {
-        return Ok(HANDLE(raw as *mut _));
-    }
-    let job = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
-    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )?;
-    }
-    *guard = Some(job.0 as isize);
-    Ok(job)
-}
-
-fn assign(job: HANDLE, child: &Child) -> Result<()> {
-    let process = HANDLE(child.as_raw_handle());
-    unsafe { AssignProcessToJobObject(job, process)? };
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,8 +519,8 @@ mod tests {
 
     /// A program that only waits, started by this process.
     fn waiting() -> Child {
-        Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
+        Command::new("sleep")
+            .arg("30")
             .stdout(Stdio::null())
             .spawn()
             .unwrap()
@@ -690,7 +582,6 @@ mod tests {
                 right: 1,
                 bottom: 1,
             },
-            vm: None,
         };
         let snapshot = crate::uia::UiSnapshot {
             values: Vec::new(),
@@ -761,7 +652,7 @@ mod tests {
         });
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         let mut server = of_this_program(port);
-        server.exe = PathBuf::from(r"C:\Windows\System32\where.exe");
+        server.exe = PathBuf::from("/bin/true");
         let error = server.ensure_running().unwrap_err().to_string();
         assert!(error.contains(&port.to_string()), "{error}");
         assert!(error.contains("is taken by"), "{error}");

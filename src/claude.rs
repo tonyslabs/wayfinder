@@ -31,24 +31,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::info;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use windows::Win32::Foundation::HGLOBAL;
-use windows::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
-};
-use windows::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
-};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
-};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::core::{HSTRING, PWSTR};
 
 use crate::clock::Stamp;
 use crate::config::{data_dir, replace_file};
 use crate::logged;
+use crate::platform::secrets;
 
 /// The entry in the Windows Credential Manager that holds the API key.
 pub const CREDENTIAL: &str = "Wayfinder/Anthropic API key";
@@ -656,22 +643,13 @@ pub fn stored_key() -> Option<String> {
     read_credential(CREDENTIAL)
 }
 
-/// A secret kept in the Windows Credential Manager under `target`, if there is one.
+/// A secret kept under `target`, if there is one.
 pub(crate) fn read_credential(target: &str) -> Option<String> {
     // The tests run on the user's own PC: they never look at the keys kept there.
     if cfg!(test) {
         return None;
     }
-    let target = HSTRING::from(target);
-    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
-    unsafe {
-        CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential).ok()?;
-        let c = &*credential;
-        let bytes =
-            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
-        CredFree(credential as *const _);
-        String::from_utf8(bytes).ok()
-    }
+    secrets::read(target)
 }
 
 /// Whether the text, without the spaces around it, has the shape of an Anthropic API key.
@@ -680,7 +658,7 @@ pub fn looks_like_key(text: &str) -> bool {
     key.starts_with("sk-ant-") && !key.chars().any(char::is_whitespace) && key.len() >= 40
 }
 
-/// Saves the API key in the Windows Credential Manager, for this Windows user only.
+/// Saves the API key, for this user only.
 pub fn store_key(key: &str) -> Result<()> {
     if !looks_like_key(key) {
         bail!("that does not look like an Anthropic API key (they start with sk-ant-)");
@@ -688,22 +666,9 @@ pub fn store_key(key: &str) -> Result<()> {
     write_credential(CREDENTIAL, key.trim())
 }
 
-/// Keeps a secret in the Windows Credential Manager under `target`, for this Windows user only.
+/// Keeps a secret under `target`, for this user only.
 pub(crate) fn write_credential(target: &str, secret: &str) -> Result<()> {
-    let target = HSTRING::from(target);
-    let user = HSTRING::from("wayfinder");
-    let mut blob = secret.as_bytes().to_vec();
-    let credential = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(target.as_ptr() as *mut _),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: PWSTR(user.as_ptr() as *mut _),
-        ..Default::default()
-    };
-    unsafe { CredWriteW(&credential, 0) }.context("saving the key in the Credential Manager")?;
-    Ok(())
+    secrets::write(target, secret)
 }
 
 /// Deletes the saved key; false when there was none.
@@ -711,58 +676,20 @@ pub fn forget_key() -> bool {
     delete_credential(CREDENTIAL)
 }
 
-/// Deletes a secret from the Credential Manager; false when there was none.
+/// Deletes a secret; false when there was none.
 pub(crate) fn delete_credential(target: &str) -> bool {
-    let target = HSTRING::from(target);
-    unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) }.is_ok()
+    secrets::delete(target)
 }
 
 /// The API key on the clipboard, if that is what it holds; the clipboard is then emptied so the
 /// key does not linger. Anything else is left where it was.
 pub fn take_key_from_clipboard() -> Option<String> {
-    unsafe {
-        OpenClipboard(None).ok()?;
-        let text = (|| {
-            let global = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
-            let pointer = GlobalLock(global) as *const u16;
-            if pointer.is_null() {
-                return None;
-            }
-            let mut len = 0;
-            while *pointer.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
-            let _ = GlobalUnlock(global);
-            Some(text)
-        })()
-        .filter(|text| looks_like_key(text));
-        if text.is_some() {
-            let _ = EmptyClipboard();
-        }
-        let _ = CloseClipboard();
-        text.map(|key| key.trim().to_string())
-    }
+    secrets::take_clipboard(looks_like_key).map(|key| key.trim().to_string())
 }
 
 /// One line typed or pasted in the console without showing it on screen, for the API key.
 pub fn read_hidden_line() -> Result<String> {
-    let mut line = String::new();
-    unsafe {
-        let input = GetStdHandle(STD_INPUT_HANDLE)?;
-        let mut mode = CONSOLE_MODE::default();
-        let console = GetConsoleMode(input, &mut mode).is_ok();
-        if console {
-            SetConsoleMode(input, CONSOLE_MODE(mode.0 & !ENABLE_ECHO_INPUT.0))?;
-        }
-        let read = std::io::stdin().read_line(&mut line);
-        if console {
-            let _ = SetConsoleMode(input, mode);
-        }
-        read.context("reading the key")?;
-    }
-    eprintln!();
-    Ok(line.trim().to_string())
+    secrets::read_hidden_line()
 }
 
 #[cfg(test)]

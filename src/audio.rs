@@ -215,57 +215,10 @@ pub fn microphones() -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The microphones as Windows lists them: each one's name, and the bus Windows found it on
-/// (`BTHHFENUM` for a Bluetooth headset's hands-free microphone, `USB`, `HDAUDIO`…). The default
-/// one first.
+/// The microphones as the system lists them: each one's name, and the bus it is on (`BTHHFENUM`
+/// for a Bluetooth headset's hands-free microphone). The default one first.
 pub fn capture_endpoints() -> Result<Vec<(String, String)>> {
-    use windows::Win32::Devices::FunctionDiscovery::{
-        PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName,
-    };
-    use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
-    };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToBSTR;
-    use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
-    };
-    let describe = |device: &IMMDevice| -> Option<(String, String)> {
-        unsafe {
-            let store = device.OpenPropertyStore(STGM_READ).ok()?;
-            let text = |key| {
-                store
-                    .GetValue(key)
-                    .and_then(|v| PropVariantToBSTR(&v))
-                    .map(|b| String::from_utf16_lossy(&b))
-                    .unwrap_or_default()
-            };
-            Some((
-                text(&PKEY_Device_FriendlyName),
-                text(&PKEY_Device_EnumeratorName),
-            ))
-        }
-    };
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .context("opening Windows' audio devices")?;
-        let default = devices
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .ok()
-            .and_then(|d| describe(&d));
-        let list = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
-        let mut all = Vec::new();
-        for i in 0..list.GetCount()? {
-            if let Some(found) = list.Item(i).ok().and_then(|d| describe(&d)) {
-                all.push(found);
-            }
-        }
-        if let Some(default) = default {
-            all.retain(|d| *d != default);
-            all.insert(0, default);
-        }
-        Ok(all)
-    }
+    crate::platform::audio::capture_endpoints()
 }
 
 /// Whether the microphone the settings pick (`device`: part of its name; empty, Windows'

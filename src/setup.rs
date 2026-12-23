@@ -28,9 +28,6 @@ use anyhow::{Context, Result, bail};
 use log::info;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
-};
 
 use crate::config::{Config, ModelChoice, data_dir};
 
@@ -54,41 +51,10 @@ pub struct Gpu {
     pub vram_mb: u64,
 }
 
-/// The graphics cards of this PC, the one with the most memory first; none for a software one.
+/// The graphics cards of this PC, the one with the most memory first. Not read yet on Linux:
+/// none, so the setup offers what needs no card.
 pub fn gpus() -> Vec<Gpu> {
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return out;
-        };
-        let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
-            i += 1;
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let name = String::from_utf16_lossy(&desc.Description)
-                .trim_end_matches('\0')
-                .trim()
-                .to_string();
-            let vendor = match desc.VendorId {
-                0x10DE => Vendor::Nvidia,
-                0x1002 | 0x1022 => Vendor::Amd,
-                0x8086 => Vendor::Intel,
-                _ => Vendor::Other,
-            };
-            out.push(Gpu {
-                name,
-                vendor,
-                vram_mb: desc.DedicatedVideoMemory as u64 / (1024 * 1024),
-            });
-        }
-    }
-    out.sort_by_key(|g| std::cmp::Reverse(g.vram_mb));
-    out
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -583,28 +549,19 @@ fn host(url: &str) -> &str {
         .unwrap_or(url)
 }
 
-/// Windows' own `tar`, which reads zips.
-fn tar() -> Result<std::process::Command> {
-    let tar = std::env::var_os("SystemRoot")
-        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
-        .filter(|p| p.exists())
-        .context("Windows' tar.exe was not found to unpack the zip")?;
-    Ok(std::process::Command::new(tar))
-}
-
 /// Unpacks a zip into a fresh folder.
 fn unzip(zip: &Path, to: &Path) -> Result<()> {
     if to.exists() {
         fs::remove_dir_all(to).with_context(|| format!("emptying {}", to.display()))?;
     }
     fs::create_dir_all(to)?;
-    let status = tar()?
-        .arg("-xf")
+    let status = std::process::Command::new("unzip")
+        .arg("-qo")
         .arg(zip)
-        .arg("-C")
+        .arg("-d")
         .arg(to)
         .status()
-        .context("running tar")?;
+        .context("running unzip")?;
     if !status.success() {
         bail!("{} could not be unpacked", zip.display());
     }
@@ -616,7 +573,11 @@ fn is_unpacked(zip: &Path, to: &Path) -> Result<bool> {
     if !to.is_dir() {
         return Ok(false);
     }
-    let list = tar()?.arg("-tf").arg(zip).output().context("running tar")?;
+    let list = std::process::Command::new("unzip")
+        .arg("-Z1")
+        .arg(zip)
+        .output()
+        .context("running unzip")?;
     if !list.status.success() {
         bail!("{} could not be read", zip.display());
     }
@@ -870,14 +831,14 @@ mod tests {
     #[test]
     fn paths_go_where_the_settings_read_them() {
         let got = [
-            (Part::ScreenServer, PathBuf::from(r"T\llama-server.exe")),
+            (Part::ScreenServer, PathBuf::from("T/llama-server.exe")),
             (Part::ScreenModel, PathBuf::from(r"M\holo.gguf")),
             (Part::Projector, PathBuf::from(r"M\mmproj.gguf")),
-            (Part::SpeechServer, PathBuf::from(r"T\whisper-server.exe")),
+            (Part::SpeechServer, PathBuf::from("T/whisper-server.exe")),
             (Part::SpeechModel, PathBuf::from(r"M\turbo.bin")),
         ];
         let plain = with_paths(&Config::default(), &got);
-        assert_eq!(plain.llama.server, PathBuf::from(r"T\llama-server.exe"));
+        assert_eq!(plain.llama.server, PathBuf::from("T/llama-server.exe"));
         assert_eq!(plain.llama.model, PathBuf::from(r"M\holo.gguf"));
         assert_eq!(plain.llama.mmproj, PathBuf::from(r"M\mmproj.gguf"));
         assert_eq!(plain.whisper.model, PathBuf::from(r"M\turbo.bin"));
@@ -1075,12 +1036,10 @@ mod tests {
         fs::write(made.join("Release").join("server.exe"), b"program").unwrap();
         fs::write(made.join("Release").join("library.dll"), b"library").unwrap();
         let zip = dir.join("made.zip");
-        let status = tar()
-            .unwrap()
-            .args(["-a", "-cf"])
+        let status = std::process::Command::new("zip")
+            .current_dir(&made)
+            .args(["-q", "-r"])
             .arg(&zip)
-            .arg("-C")
-            .arg(&made)
             .arg("Release")
             .status()
             .unwrap();

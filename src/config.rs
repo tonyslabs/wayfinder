@@ -1,4 +1,4 @@
-//! Settings, read from `%APPDATA%\wayfinder\config.toml`.
+//! Settings, read from `~/.config/wayfinder/config.toml`.
 //!
 //! The repository ships `config.example.toml`; the real file (with local paths) lives only on the
 //! user's machine. Every field has a default, so a config only needs the lines that differ.
@@ -57,8 +57,6 @@ pub struct Config {
     pub journal: JournalConfig,
     /// Calling it by name.
     pub wake: WakeConfig,
-    /// Reading and using the windows inside Hyper-V VMs.
-    pub vm: VmConfig,
     /// Saying the answers out loud.
     pub voice: VoiceConfig,
     /// Claude models in the Model menu (`claude` in a `[[models]]` entry).
@@ -145,14 +143,6 @@ impl Default for ClaudeConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VmConfig {
-    /// Take connections from the Wayfinder agent (`wayfinder-guest.exe`) running inside this PC's
-    /// Hyper-V VMs, and read a VM's window through it.
-    pub enabled: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WakeConfig {
@@ -160,7 +150,7 @@ pub struct WakeConfig {
     /// the wake-word model hears it until a name is said.
     pub enabled: bool,
     /// The names: "wayfinder" is built in; others are models trained with `train/wake.py`, in
-    /// `%LOCALAPPDATA%\wayfinder\wake\<name>.json`.
+    /// `~/.local/share/wayfinder/wake/<name>.json`.
     pub words: Vec<String>,
 }
 
@@ -341,7 +331,6 @@ impl Default for Config {
             learn: true,
             journal: JournalConfig::default(),
             wake: WakeConfig::default(),
-            vm: VmConfig::default(),
             voice: VoiceConfig::default(),
             claude: ClaudeConfig::default(),
             media: MediaConfig::default(),
@@ -375,20 +364,32 @@ impl Default for WhisperConfig {
     }
 }
 
-/// `%APPDATA%\wayfinder`.
+/// `$XDG_CONFIG_HOME/wayfinder`, or `~/.config/wayfinder`.
 pub fn config_dir() -> Result<PathBuf> {
-    let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
-    Ok(PathBuf::from(appdata).join("wayfinder"))
+    xdg("XDG_CONFIG_HOME", ".config")
 }
 
-/// `%LOCALAPPDATA%\wayfinder`: logs, lessons and the journal. `WAYFINDER_DATA_DIR` moves it
-/// (for tests).
+/// `~/.local/share/wayfinder` (or under `$XDG_DATA_HOME`): logs, lessons and the journal.
+/// `WAYFINDER_DATA_DIR` moves it (for tests).
 pub fn data_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("WAYFINDER_DATA_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(local).join("wayfinder"))
+    xdg("XDG_DATA_HOME", ".local/share")
+}
+
+fn xdg(variable: &str, under_home: &str) -> Result<PathBuf> {
+    // The specification ignores a relative path.
+    let base = match std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(base) => base,
+        None => {
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(under_home)
+        }
+    };
+    Ok(base.join("wayfinder"))
 }
 
 /// Writes `contents` to `path` through a file beside it, so a failure halfway leaves the old one.
@@ -503,7 +504,7 @@ impl Config {
     }
 }
 
-/// What the user picked in the tray menu, kept between runs in `%LOCALAPPDATA%\wayfinder\state.json`.
+/// What the user picked in the tray menu, kept between runs in `~/.local/share/wayfinder/state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -776,7 +777,7 @@ mod tests {
 
     #[test]
     fn without_a_models_list_the_llama_model_is_the_only_choice() {
-        let config = Config::parse("[llama]\nmodel = 'D:\\m\\Holo.Q6_K.gguf'\n").unwrap();
+        let config = Config::parse("[llama]\nmodel = '/m/Holo.Q6_K.gguf'\n").unwrap();
         let choices = config.model_choices();
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].name, "Holo.Q6_K");

@@ -1,45 +1,16 @@
-//! What is on screen, read from Windows UI Automation (the accessibility tree).
+//! What is on screen, read from the accessibility tree.
 //!
-//! Apps describe their buttons, fields, links and menus to screen readers through UI Automation:
-//! each element has a name, a type and its exact rectangle on screen. Reading that tree is fast and
-//! exact, so the model can pick "element 12" instead of guessing pixels from a screenshot.
-//!
-//! The whole subtree of the foreground window comes back in **one** cross-process call
-//! (`ElementFromHandleBuildCache` with a cache request for the subtree): asking for each property of
-//! each element separately would mean thousands of calls into the other app.
+//! Apps describe their buttons, fields, links and menus to screen readers: each element has a
+//! name, a type and its exact rectangle on screen. Reading that tree is fast and exact, so the
+//! model can pick "element 12" instead of guessing pixels from a screenshot. The calls are in
+//! `platform::a11y` and `platform::desktop`; the rules of what is kept are here.
 
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, UNICODE_STRING};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
-use windows::Win32::System::Ole::SafeArrayDestroy;
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker,
-    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WindowFromPoint,
-};
-use windows::core::{BOOL, Interface, PWSTR};
+
+use crate::platform::{a11y, desktop, process};
 
 /// A rectangle in physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -80,17 +51,6 @@ impl Rect {
     }
 }
 
-impl From<RECT> for Rect {
-    fn from(r: RECT) -> Self {
-        Self {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        }
-    }
-}
-
 /// The foreground window: what the user is looking at.
 #[derive(Debug, Clone)]
 pub struct ForegroundWindow {
@@ -98,27 +58,19 @@ pub struct ForegroundWindow {
     pub title: String,
     /// The process file name, such as `Obsidian.exe`.
     pub process: String,
-    /// The app's own process: the same as `process`, except for Store apps, whose top window
-    /// belongs to `ApplicationFrameHost.exe` (`CalculatorApp.exe` for the Calculator).
+    /// The app's own process (the same as `process` here).
     pub app: String,
     pub rect: Rect,
-    /// For a window inside a VM: the guest agent that reads it, and the VM's window on this PC.
-    /// Its `hwnd` is then the guest's, and `rect` is on this PC's screen.
-    pub vm: Option<Box<crate::guest::Vm>>,
 }
 
 impl ForegroundWindow {
     /// The (title, process) pairs that settings such as `blocked_windows` and `[journal] private`
-    /// match: the window's own, and the VM window's for a window inside a VM.
+    /// match.
     pub fn names(&self) -> Vec<(&str, &str)> {
-        let mut names = vec![
+        vec![
             (self.title.as_str(), self.process.as_str()),
             (self.title.as_str(), self.app.as_str()),
-        ];
-        if let Some(vm) = &self.vm {
-            names.push((vm.host_title.as_str(), vm.host_process.as_str()));
-        }
-        names
+        ]
     }
 }
 
@@ -169,68 +121,34 @@ pub struct RawElement {
 }
 
 pub fn foreground_window() -> Result<ForegroundWindow> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        anyhow::bail!("there is no foreground window");
-    }
-    describe(hwnd)
+    desktop::foreground()
 }
 
 /// The first visible top-level window whose title contains `needle` (ignoring case).
 pub fn find_window(needle: &str) -> Result<ForegroundWindow> {
-    struct Search {
-        needle: String,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        unsafe {
-            let search = &mut *(data.0 as *mut Search);
-            if IsWindowVisible(hwnd).as_bool() {
-                let mut buf = [0u16; 512];
-                let len = GetWindowTextW(hwnd, &mut buf);
-                let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]).to_lowercase();
-                if !title.is_empty() && title.contains(&search.needle) {
-                    search.found = Some(hwnd);
-                    return BOOL(0); // stop
-                }
-            }
-            BOOL(1)
-        }
-    }
-    let mut search = Search {
-        needle: needle.to_lowercase(),
-        found: None,
-    };
-    unsafe {
-        // EnumWindows reports an "error" when the callback stops it early; the result is in `found`.
-        let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
-    }
-    match search.found {
-        Some(hwnd) => describe(hwnd),
-        None => anyhow::bail!("no visible window has {needle:?} in its title"),
-    }
+    let wanted = needle.to_lowercase();
+    desktop::on_screen()?
+        .into_iter()
+        .map(|w| w.window)
+        .find(|w| !w.title.is_empty() && w.title.to_lowercase().contains(&wanted))
+        .with_context(|| format!("no visible window has {needle:?} in its title"))
 }
 
-/// The top-level windows a user can switch to, front first: those the taskbar and Alt+Tab show
-/// (visible, with a title, not owned by another window, not a tool window, not hidden by the
-/// shell), without Wayfinder's own and the desktop's. At most `max`.
+/// Every window that shows on screen; none, said in the log, when they cannot be listed.
+fn on_screen() -> Vec<desktop::OnScreen> {
+    desktop::on_screen().unwrap_or_else(|e| {
+        log::warn!("{e:#}");
+        Vec::new()
+    })
+}
+
+/// The top-level windows a user can switch to, front first, without Wayfinder's own. At most
+/// `max`.
 pub fn open_windows(max: usize) -> Vec<ForegroundWindow> {
-    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        unsafe {
-            let found = &mut *(data.0 as *mut Vec<HWND>);
-            if is_switchable(hwnd) {
-                found.push(hwnd);
-            }
-            BOOL(1)
-        }
-    }
-    let mut found: Vec<HWND> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut Vec<HWND> as isize));
-    }
-    found
+    on_screen()
         .into_iter()
-        .filter_map(|hwnd| describe(hwnd).ok())
+        .filter(|w| w.switchable)
+        .map(|w| w.window)
         .filter(|w| !w.title.trim().is_empty() && !w.app.to_lowercase().starts_with("wayfinder"))
         .take(max)
         .collect()
@@ -240,280 +158,95 @@ pub fn open_windows(max: usize) -> Vec<ForegroundWindow> {
 #[derive(Debug, Clone)]
 pub struct Shown {
     pub window: ForegroundWindow,
-    /// Nothing behind it shows through, as far as Windows tells: a layered window may be
-    /// transparent, and so may a small one that Windows keeps no picture of.
+    /// Nothing behind it shows through, as far as the window system tells.
     pub covers: bool,
     /// Clicks and looks go through it: an overlay, like Wayfinder's own.
     pub see_through: bool,
 }
 
+/// How a window is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Surface {
+    /// It may be transparent.
+    pub layered: bool,
+    /// Clicks go through it.
+    pub see_through: bool,
+    /// The window system keeps no picture of it: it may show nothing.
+    pub no_picture: bool,
+}
+
 /// Every top-level window that shows on screen, front first: besides those of `open_windows`,
 /// dialogs, tool windows, menus and windows without a title, which a picture of the screen shows
 /// just the same.
-pub fn shown_windows() -> Vec<Shown> {
-    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        unsafe {
-            let found = &mut *(data.0 as *mut Vec<HWND>);
-            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) {
-                found.push(hwnd);
-            }
-            BOOL(1)
-        }
-    }
-    let mut found: Vec<HWND> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut Vec<HWND> as isize));
-    }
-    found
+///
+/// An error when they cannot be listed: a picture of the screen must not be taken then, since
+/// what to paint black in it is unknown.
+pub fn shown_windows() -> Result<Vec<Shown>> {
+    Ok(desktop::on_screen()?
         .into_iter()
-        .filter_map(|hwnd| {
-            let window = describe(hwnd).ok().filter(|w| !w.rect.is_empty())?;
-            let style = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32);
-            Some(Shown {
-                window,
-                covers: covers(style, unsafe { is_switchable(hwnd) }),
-                see_through: style.contains(WS_EX_TRANSPARENT),
-            })
+        .filter(|w| !w.window.rect.is_empty())
+        .map(|w| Shown {
+            covers: covers(w.surface, w.switchable),
+            see_through: w.surface.see_through,
+            window: w.window,
         })
-        .collect()
+        .collect())
 }
 
-/// Whether a window with this extended style hides what is behind it. One that Windows keeps no
-/// picture of (`WS_EX_NOREDIRECTIONBITMAP`) draws itself, all of it or not: an app's window does,
-/// a helper window may be there and show nothing.
-fn covers(style: WINDOW_EX_STYLE, switchable: bool) -> bool {
-    !style.contains(WS_EX_LAYERED)
-        && !style.contains(WS_EX_TRANSPARENT)
-        && (switchable || !style.contains(WS_EX_NOREDIRECTIONBITMAP))
+/// Whether a window drawn this way hides what is behind it. One with no picture kept draws
+/// itself, all of it or not: an app's window does, a helper window may be there and show
+/// nothing.
+fn covers(surface: Surface, switchable: bool) -> bool {
+    !surface.layered && !surface.see_through && (switchable || !surface.no_picture)
 }
 
-/// The windows that own a window of this PC, the nearest first: a dialog's title says little of
-/// whose it is, and its owner's title and process tell.
+/// The windows that own a window, the nearest first: a dialog's title says little of whose it
+/// is, and its owner's title and process tell.
 pub fn owners(window: &ForegroundWindow) -> Vec<ForegroundWindow> {
     /// Longer than any chain of dialogs.
     const MOST: usize = 8;
     let mut found = Vec::new();
-    if window.vm.is_some() {
-        return found; // its handle is the VM's
-    }
-    let mut hwnd = HWND(window.hwnd as *mut _);
+    let mut handle = window.hwnd;
     while found.len() < MOST
-        && let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) }
-        && !owner.is_invalid()
+        && let Some(owner) = desktop::owner(handle)
+        && let Ok(described) = desktop::describe(owner)
     {
-        hwnd = owner;
-        if let Ok(owner) = describe(owner) {
-            found.push(owner);
-        } else {
-            break;
-        }
+        handle = owner;
+        found.push(described);
     }
     found
 }
 
-/// Shell windows that are always "open" but are not something to switch to.
-const SHELL_CLASSES: &[&str] = &[
-    "Progman",
-    "WorkerW",
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-];
-
-unsafe fn is_switchable(hwnd: HWND) -> bool {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return false;
-        }
-        if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
-            return false;
-        }
-        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
-            return false;
-        }
-        if is_cloaked(hwnd) {
-            return false;
-        }
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut class);
-        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-        !SHELL_CLASSES.contains(&class.as_str())
-    }
-}
-
-/// A cloaked window is drawn by no one: a Store app suspended in the background, a window on
-/// another virtual desktop.
-unsafe fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-    }
-}
-
-/// A top-level window of this PC by its handle.
+/// A top-level window by its handle.
 pub fn window(hwnd: isize) -> Result<ForegroundWindow> {
     if !is_window(hwnd) {
         anyhow::bail!("the window is gone");
     }
-    describe(HWND(hwnd as *mut _))
-}
-
-fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
-    unsafe {
-        let mut buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let process = process_name(pid).unwrap_or_default();
-        let app = if process.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-            hosted_app(hwnd, pid).unwrap_or_else(|| process.clone())
-        } else {
-            process.clone()
-        };
-
-        let mut rect = RECT::default();
-        // The extended frame bounds exclude the invisible resize border and shadow.
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rect as *mut _ as *mut _,
-            size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            GetWindowRect(hwnd, &mut rect)?;
-        }
-        Ok(ForegroundWindow {
-            hwnd: hwnd.0 as isize,
-            title,
-            process,
-            app,
-            rect: rect.into(),
-            vm: None,
-        })
-    }
+    desktop::describe(hwnd)
 }
 
 /// Whether a window still exists.
 pub fn is_window(hwnd: isize) -> bool {
-    unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+    desktop::exists(hwnd)
 }
 
 /// Where a window is now, without its invisible resize border.
 pub fn window_rect(hwnd: isize) -> Option<Rect> {
-    let hwnd = HWND(hwnd as *mut _);
-    let mut rect = RECT::default();
-    unsafe {
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rect as *mut _ as *mut _,
-            size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            GetWindowRect(hwnd, &mut rect).ok()?;
-        }
-    }
-    Some(rect.into())
-}
-
-/// The process of a Store app inside an `ApplicationFrameHost` window: the first child window
-/// that belongs to another process.
-fn hosted_app(frame: HWND, frame_pid: u32) -> Option<String> {
-    struct Search {
-        frame_pid: u32,
-        found: u32,
-    }
-    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(lparam.0 as *mut Search) };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != 0 && pid != search.frame_pid {
-            search.found = pid;
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut search = Search {
-        frame_pid,
-        found: 0,
-    };
-    unsafe {
-        let _ = EnumChildWindows(
-            Some(frame),
-            Some(each),
-            LPARAM(&mut search as *mut Search as isize),
-        );
-    }
-    (search.found != 0)
-        .then(|| process_name(search.found).ok())
-        .flatten()
+    desktop::rect(hwnd)
 }
 
 pub(crate) fn process_name(pid: u32) -> Result<String> {
-    let path = process_path(pid)?;
-    Ok(path.rsplit('\\').next().unwrap_or(&path).to_string())
+    let path = process::path(pid)?;
+    Ok(path
+        .file_name()
+        .context("the process has no program name")?
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// The program a process runs, with its folder.
-pub(crate) fn process_path(pid: u32) -> Result<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        );
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-        result?;
-        Ok(String::from_utf16_lossy(&buf[..size as usize]))
-    }
-}
-
-/// The command line of a process, when Windows lets it be read.
-pub(crate) fn command_line(pid: u32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        // A UNICODE_STRING, then the text it points at.
-        let mut buf = vec![0usize; 8192];
-        let mut size = 0u32;
-        let status = NtQueryInformationProcess(
-            handle,
-            ProcessCommandLineInformation,
-            buf.as_mut_ptr() as *mut _,
-            size_of_val(buf.as_slice()) as u32,
-            &mut size,
-        );
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-        if status.is_err() {
-            return None;
-        }
-        let line = &*(buf.as_ptr() as *const UNICODE_STRING);
-        if line.Buffer.is_null() {
-            return None;
-        }
-        let text = std::slice::from_raw_parts(line.Buffer.0, line.Length as usize / 2);
-        Some(String::from_utf16_lossy(text))
-    }
-}
-
-/// The process a window belongs to.
-pub(crate) fn process_id(hwnd: isize) -> u32 {
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
-    pid
+pub(crate) fn process_path(pid: u32) -> Result<std::path::PathBuf> {
+    Ok(process::path(pid)?)
 }
 
 /// How long an app may take to give a control of its window, and then to answer about it, when
@@ -522,38 +255,17 @@ pub(crate) fn process_id(hwnd: isize) -> u32 {
 const READ_LIMIT: Duration = Duration::from_secs(5);
 /// The same when Wayfinder uses a control: nothing else is tried if it cannot be found.
 pub(crate) const USE_LIMIT: Duration = Duration::from_secs(10);
-const CONNECTION_LIMIT_MS: u32 = 2000;
 
-/// A UI Automation client that stops waiting for an app after `limit`, so a window that does not
-/// answer does not keep the request, and the user, waiting.
-pub(crate) fn automation(limit: Duration) -> Result<IUIAutomation> {
-    unsafe {
-        // Returns S_FALSE when this thread already joined the multithreaded apartment: both are fine.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation2 =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .context("creating the UI Automation client")?;
-        let _ = automation.SetConnectionTimeout(CONNECTION_LIMIT_MS);
-        let _ = automation.SetTransactionTimeout(limit.as_millis() as u32);
-        Ok(automation.cast()?)
-    }
-}
-
-/// Fails for a window that stopped answering Windows itself (the one that gets "not responding"
-/// in its title): each question about it would wait until its limit.
+/// Fails for a window that stopped answering: each question about it would wait until its limit.
 pub(crate) fn check_responding(hwnd: isize) -> Result<()> {
-    if unsafe { IsHungAppWindow(HWND(hwnd as *mut _)) }.as_bool() {
-        anyhow::bail!("the window is not responding");
-    }
-    Ok(())
+    desktop::check_responding(hwnd)
 }
 
-/// Reads the accessibility tree of a window. Call it from a thread that is not running a window
-/// message loop of Wayfinder's own (UI Automation may call back into the window's thread).
+/// Reads the accessibility tree of a window.
 pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
     let started = Instant::now();
     check_responding(window.hwnd)?;
-    let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
+    let raw = read_tree(window.hwnd)?;
     let total = raw.len();
     let texts: Vec<RawElement> = raw
         .iter()
@@ -562,7 +274,7 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
         .collect();
     let elements = select_elements(raw, &window.rect, &window.title, max_elements);
     // The title once the controls were read: a browser may have gone to another page meanwhile.
-    if let Ok(now) = describe(HWND(window.hwnd as *mut _)) {
+    if let Ok(now) = desktop::describe(window.hwnd) {
         window.title = now.title;
     }
     // Each text back to its element as listed (same kind and place; the name may be shortened).
@@ -592,37 +304,17 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
     })
 }
 
-unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
-    unsafe {
-        let automation = automation(READ_LIMIT)?;
-        let request = automation.CreateCacheRequest()?;
-        for property in [
-            UIA_NamePropertyId,
-            UIA_ControlTypePropertyId,
-            UIA_BoundingRectanglePropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_IsEnabledPropertyId,
-            UIA_ValueValuePropertyId,
-            UIA_IsValuePatternAvailablePropertyId,
-            UIA_IsPasswordPropertyId,
-        ] {
-            request.AddProperty(property)?;
-        }
-        request.SetTreeScope(TreeScope_Subtree)?;
-        request.SetTreeFilter(&automation.ControlViewCondition()?)?;
-        // A window that failed a moment ago most likely fails again, after seconds of trying: it is
-        // read control by control from the start.
-        let window = hwnd.0 as isize;
-        if live_only().contains(window, Instant::now()) {
-            return read_tree_live(&automation, hwnd);
-        }
-        let root = match automation.ElementFromHandleBuildCache(hwnd, &request) {
-            Ok(root) => {
+fn read_tree(window: isize) -> Result<Vec<RawElement>> {
+    // A window that failed a moment ago most likely fails again, after seconds of trying: it is
+    // read control by control from the start.
+    if !live_only().contains(window, Instant::now()) {
+        match a11y::read_tree(window, READ_LIMIT) {
+            Ok(nodes) => {
                 live_only().forget(window);
-                root
+                return Ok(nodes.into_iter().map(raw_element).collect());
             }
-            // Some apps (web views among them) send a tree UI Automation cannot read in one go
-            // ("Malformed Cacheresponse"): it is read control by control instead.
+            // Some apps send a tree that cannot be read in one go: it is read control by control
+            // instead.
             Err(e) => {
                 check_responding(window)?;
                 let wait = live_only().add(window, Instant::now());
@@ -631,14 +323,11 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
                      for {} s",
                     wait.as_secs()
                 );
-                return read_tree_live(&automation, hwnd);
             }
-        };
-
-        let mut out = Vec::new();
-        walk(&root, 0, &mut out)?;
-        Ok(out)
+        }
     }
+    let nodes = a11y::read_tree_live(window, LIVE_LIMIT, LIVE_TIME)?;
+    Ok(nodes.into_iter().map(raw_element).collect())
 }
 
 /// The windows whose tree could not be read in one go.
@@ -717,318 +406,80 @@ fn field_text(control_type: i32, text: Option<String>) -> FieldText {
     }
 }
 
-/// The text of a string property, or `None` for a value of another type.
-fn string_of(value: &VARIANT) -> Option<String> {
-    unsafe {
-        let inner = &value.Anonymous.Anonymous;
-        (inner.vt == VT_BSTR).then(|| String::from_utf16_lossy(&inner.Anonymous.bstrVal))
-    }
-}
-
 /// Whether a control is one whose text is read: a text box or a document
 /// (UIA_EditControlTypeId and UIA_DocumentControlTypeId).
 fn holds_text(control_type: i32) -> bool {
     matches!(control_type, 50004 | 50030)
 }
 
-/// The text a text box or a document holds, never a password's.
-unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> FieldText {
-    if !holds_text(control_type) {
-        return FieldText::default();
-    }
-    unsafe {
-        if element.CachedIsPassword().is_ok_and(|p| p.as_bool()) {
-            return FieldText::default();
-        }
-        // Asked for the text of a control that does not give it, Windows answers "": that is not
-        // an empty field.
-        let gives_it = element
-            .GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId)
-            .is_ok_and(|v| is_true(&v));
-        let text = gives_it
-            .then(|| {
-                element
-                    .GetCachedPropertyValue(UIA_ValueValuePropertyId)
-                    .ok()
-            })
-            .flatten();
-        field_text(control_type, text.as_ref().and_then(string_of))
+/// A control as Wayfinder keeps it: only a text box's or a document's text is kept, and never a
+/// password's; one that is not known not to be a password counts as one.
+fn raw_element(node: a11y::Node) -> RawElement {
+    let (value, unread) = if !holds_text(node.control_type) {
+        FieldText::default()
+    } else if treated_as_password(node.password) {
+        // Its text is never read, so it is not to be taken for an empty field.
+        (String::new(), true)
+    } else {
+        field_text(node.control_type, node.text)
+    };
+    RawElement {
+        name: node.name,
+        value,
+        unread,
+        control_type: node.control_type,
+        rect: node.rect,
+        offscreen: node.offscreen,
     }
 }
 
-fn is_true(value: &VARIANT) -> bool {
-    unsafe {
-        let inner = &value.Anonymous.Anonymous;
-        inner.vt == VT_BOOL && inner.Anonymous.boolVal.as_bool()
-    }
+/// Whether a control is to be taken for a password field: when in doubt, it is.
+pub(crate) fn treated_as_password(said: Option<bool>) -> bool {
+    said.unwrap_or(true)
 }
 
 /// How many controls, and how long, a tree read control by control may take.
 const LIVE_LIMIT: usize = 1500;
 const LIVE_TIME: Duration = Duration::from_millis(2500);
 
-/// Reads the tree without a cache, one control at a time: slower, for windows whose tree cannot
-/// be read in one go.
-///
-/// Such a tree can hold itself: a web view's page lists the page again inside it, dozens of
-/// times (33,000 controls for 400 real ones). A control already read (the same runtime id) is
-/// skipped with all it holds, so the real tree is read whole, and quickly.
-unsafe fn read_tree_live(automation: &IUIAutomation, hwnd: HWND) -> Result<Vec<RawElement>> {
-    unsafe {
-        let root = automation
-            .ElementFromHandle(hwnd)
-            .context("reading the window's accessibility tree")?;
-        let walker = automation.ControlViewWalker()?;
-        let started = Instant::now();
-        let mut walk = LiveWalk {
-            walker,
-            started,
-            seen: HashSet::new(),
-            repeats: 0,
-            out: Vec::new(),
-        };
-        walk.visit(&root, 0);
-        let cut = walk.out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME;
-        log::info!(
-            "read {} controls one by one in {} ms{}{}",
-            walk.out.len(),
-            started.elapsed().as_millis(),
-            if walk.repeats > 0 {
-                format!(" ({} repeated parts of the tree skipped)", walk.repeats)
-            } else {
-                String::new()
-            },
-            if cut { " (cut short)" } else { "" }
-        );
-        Ok(walk.out)
-    }
-}
-
-/// A tree read control by control.
-struct LiveWalk {
-    walker: IUIAutomationTreeWalker,
-    started: Instant,
-    /// The runtime ids read so far.
-    seen: HashSet<Vec<i32>>,
-    repeats: usize,
-    out: Vec<RawElement>,
-}
-
-impl LiveWalk {
-    fn full(&self) -> bool {
-        self.out.len() >= LIVE_LIMIT || self.started.elapsed() >= LIVE_TIME
-    }
-
-    unsafe fn visit(&mut self, element: &IUIAutomationElement, depth: usize) {
-        unsafe {
-            if let Some(id) = runtime_id(element)
-                && !self.seen.insert(id)
-            {
-                self.repeats += 1;
-                return;
-            }
-            let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
-            let (value, unread) = current_text(element, control_type);
-            self.out.push(RawElement {
-                name: element
-                    .CurrentName()
-                    .map(|b| String::from_utf16_lossy(&b))
-                    .unwrap_or_default(),
-                value,
-                unread,
-                control_type,
-                rect: element
-                    .CurrentBoundingRectangle()
-                    .map(Rect::from)
-                    .unwrap_or_default(),
-                offscreen: element
-                    .CurrentIsOffscreen()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false),
-            });
-            if depth > 60 || self.full() {
-                return;
-            }
-            let mut child = self.walker.GetFirstChildElement(element).ok();
-            while let Some(c) = child {
-                self.visit(&c, depth + 1);
-                if self.full() {
-                    return;
-                }
-                child = self.walker.GetNextSiblingElement(&c).ok();
-            }
-        }
-    }
-}
-
-/// The element's runtime id: the same control has the same one wherever it is reached from.
-unsafe fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
-    unsafe {
-        let array = element.GetRuntimeId().ok()?;
-        if array.is_null() {
-            return None;
-        }
-        let a = &*array;
-        let id = (a.cDims == 1 && !a.pvData.is_null()).then(|| {
-            std::slice::from_raw_parts(a.pvData as *const i32, a.rgsabound[0].cElements as usize)
-                .to_vec()
-        });
-        let _ = SafeArrayDestroy(array);
-        id.filter(|id| !id.is_empty())
-    }
-}
-
-/// `cached_text`, read live.
-unsafe fn current_text(element: &IUIAutomationElement, control_type: i32) -> FieldText {
-    if !holds_text(control_type) {
-        return FieldText::default();
-    }
-    unsafe {
-        if element.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
-            return FieldText::default();
-        }
-        let gives_it = element
-            .GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId)
-            .is_ok_and(|v| is_true(&v));
-        let text = gives_it
-            .then(|| {
-                element
-                    .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
-                    .ok()
-            })
-            .flatten();
-        field_text(control_type, text.as_ref().and_then(string_of))
-    }
-}
-
 /// The most of a text box's or document's text that is read.
 const VALUE_CHARS: usize = 20_000;
 
-unsafe fn walk(
-    element: &IUIAutomationElement,
-    depth: usize,
-    out: &mut Vec<RawElement>,
-) -> Result<()> {
-    unsafe {
-        let control_type = element.CachedControlType().map(|t| t.0).unwrap_or(0);
-        let (value, unread) = cached_text(element, control_type);
-        out.push(RawElement {
-            name: element
-                .CachedName()
-                .map(|b| String::from_utf16_lossy(&b))
-                .unwrap_or_default(),
-            value,
-            unread,
-            control_type,
-            rect: element
-                .CachedBoundingRectangle()
-                .map(Rect::from)
-                .unwrap_or_default(),
-            offscreen: element
-                .CachedIsOffscreen()
-                .map(|b| b.as_bool())
-                .unwrap_or(false),
-        });
-        // Deep trees are rare and almost never useful; this also guards against cycles.
-        if depth > 60 {
-            return Ok(());
-        }
-        let Ok(children) = element.GetCachedChildren() else {
-            return Ok(());
-        };
-        for i in 0..children.Length().unwrap_or(0) {
-            if let Ok(child) = children.GetElement(i) {
-                walk(&child, depth + 1, out)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Whether the keyboard focus is in a text box or a document (where Delete deletes text).
 pub fn focus_is_text() -> bool {
-    // UIA_EditControlTypeId and UIA_DocumentControlTypeId.
-    const EDIT: i32 = 50004;
-    const DOCUMENT: i32 = 50030;
-    unsafe {
-        let Ok(automation) = automation(READ_LIMIT) else {
-            return false;
-        };
-        automation
-            .GetFocusedElement()
-            .and_then(|e| e.CurrentControlType())
-            .is_ok_and(|t| t.0 == EDIT || t.0 == DOCUMENT)
-    }
+    a11y::focused().is_ok_and(|n| holds_text(n.control_type))
 }
 
-/// Whether what is typed now goes into a password field; `None` when Windows does not say which
-/// control has the keyboard focus, or what it is.
+/// Whether what is typed now goes into a password field; `None` when the toolkit does not say
+/// which control has the keyboard focus, or what it is.
 pub fn focus_is_password() -> Option<bool> {
-    unsafe {
-        let element = automation(READ_LIMIT).ok()?.GetFocusedElement().ok()?;
-        element.CurrentIsPassword().ok().map(|p| p.as_bool())
-    }
+    a11y::focused().ok()?.password
 }
 
 /// The control that has the keyboard focus, as a list element (numbered 0): its kind and its
-/// name, or what Windows calls its kind when it has no name ("search box" in some apps).
+/// name, or what its toolkit calls its kind when it has no name ("search box" in some apps).
 pub fn focused_element() -> Option<UiElement> {
-    unsafe {
-        let element = automation(READ_LIMIT).ok()?.GetFocusedElement().ok()?;
-        let kind = kind_name(element.CurrentControlType().ok()?.0);
-        let mut name = element
-            .CurrentName()
-            .map(|b| String::from_utf16_lossy(&b))
-            .unwrap_or_default();
-        if name.trim().is_empty() {
-            name = element
-                .CurrentLocalizedControlType()
-                .map(|b| String::from_utf16_lossy(&b))
-                .unwrap_or_default();
-        }
-        let rect = element
-            .CurrentBoundingRectangle()
-            .map(|r| Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            })
-            .unwrap_or_default();
-        Some(UiElement {
-            id: 0,
-            name,
-            full_name: None,
-            kind,
-            rect,
-        })
-    }
+    let node = a11y::focused().ok()?;
+    let name = if node.name.trim().is_empty() {
+        node.kind_label
+    } else {
+        node.name
+    };
+    Some(UiElement {
+        id: 0,
+        name,
+        full_name: None,
+        kind: kind_name(node.control_type),
+        rect: node.rect,
+    })
 }
 
 /// The element under a screen point, and the top-level window it belongs to (as a raw handle).
 pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
-    unsafe {
-        let point = POINT { x, y };
-        let element = automation(READ_LIMIT)?
-            .ElementFromPoint(point)
-            .context("reading the element under the pointer")?;
-        let raw = RawElement {
-            value: String::new(),
-            unread: false,
-            name: element
-                .CurrentName()
-                .map(|b| String::from_utf16_lossy(&b))
-                .unwrap_or_default(),
-            control_type: element.CurrentControlType().map(|t| t.0).unwrap_or(0),
-            rect: element
-                .CurrentBoundingRectangle()
-                .map(Rect::from)
-                .unwrap_or_default(),
-            offscreen: false,
-        };
-        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
-        Ok((raw, root.0 as isize))
-    }
+    let (node, window) = a11y::element_at(x, y)?;
+    let mut element = raw_element(node);
+    (element.value, element.unread) = FieldText::default();
+    Ok((element, window))
 }
 
 /// Whether an element of this type is something a user acts on (a button, a tab, a field…).
@@ -1281,32 +732,48 @@ mod tests {
     }
 
     #[test]
-    fn a_client_stops_waiting_for_an_app_after_the_limit() {
-        let automation = automation(READ_LIMIT).unwrap();
-        let limits: IUIAutomation2 = automation.cast().unwrap();
-        let limit = unsafe { limits.TransactionTimeout() }.unwrap();
-        assert_eq!(u128::from(limit), READ_LIMIT.as_millis());
-        let limit = unsafe { limits.ConnectionTimeout() }.unwrap();
-        assert_eq!(limit, CONNECTION_LIMIT_MS);
-    }
-
-    #[test]
     fn a_processs_command_line_can_be_read() {
         // This test's own process.
-        let line = command_line(std::process::id()).unwrap();
+        let line = process::command_line(std::process::id()).unwrap();
         assert!(line.to_lowercase().contains("wayfinder"), "{line}");
-        assert_eq!(command_line(0), None);
+        assert_eq!(process::command_line(0), None);
     }
 
     #[test]
     fn only_a_solid_window_covers_what_is_behind_it() {
-        assert!(covers(WINDOW_EX_STYLE(0), true));
-        assert!(covers(WS_EX_TOOLWINDOW, false));
-        assert!(!covers(WS_EX_LAYERED, true));
-        assert!(!covers(WS_EX_LAYERED | WS_EX_TRANSPARENT, false));
+        let plain = Surface::default();
+        let layered = Surface {
+            layered: true,
+            ..plain
+        };
+        let see_through = Surface {
+            see_through: true,
+            ..layered
+        };
+        let no_picture = Surface {
+            no_picture: true,
+            ..plain
+        };
+        assert!(covers(plain, true));
+        assert!(covers(plain, false));
+        assert!(!covers(layered, true));
+        assert!(!covers(see_through, false));
         // Drawn by the app itself: its main window is there, a helper window may show nothing.
-        assert!(covers(WS_EX_NOREDIRECTIONBITMAP, true));
-        assert!(!covers(WS_EX_NOREDIRECTIONBITMAP, false));
+        assert!(covers(no_picture, true));
+        assert!(!covers(no_picture, false));
+    }
+
+    #[test]
+    fn a_text_of_what_may_be_a_password_is_never_kept() {
+        let node = |password| a11y::Node {
+            control_type: 50004,
+            password,
+            text: Some("hunter2".into()),
+            ..Default::default()
+        };
+        assert_eq!(raw_element(node(None)).value, "");
+        assert_eq!(raw_element(node(Some(true))).value, "");
+        assert_eq!(raw_element(node(Some(false))).value, "hunter2");
     }
 
     const WINDOW: Rect = Rect {
@@ -1480,7 +947,7 @@ mod tests {
             "",
             10,
         );
-        // Shown short, and as it is for Windows, which looks controls up by their exact name.
+        // Shown short, and as it is for the toolkit, where controls are looked up by their exact name.
         assert_eq!(elements[0].full_name, None);
         assert_eq!(elements[0].whole_name(), "Save");
         assert_eq!(elements[1].name.chars().count(), NAME_CHARS);
@@ -1506,7 +973,6 @@ mod tests {
                     right: 1100,
                     bottom: 600,
                 },
-                vm: None,
             },
             elements: vec![UiElement {
                 id: 1,

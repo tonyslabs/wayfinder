@@ -73,9 +73,6 @@ pub struct Strings {
     pub listen_for: &'static str,
     pub wake_failed: &'static str,
     pub wake_waiting: &'static str,
-    pub no_guest: &'static str,
-    /// Several VMs, and nothing says which one is in front.
-    pub which_guest: &'static str,
     pub speak_answers: &'static str,
     pub private_needs_local: &'static str,
     pub speech_language: &'static str,
@@ -206,8 +203,6 @@ pub static EN: Strings = Strings {
     listen_for: "Listen for",
     wake_failed: "The wake word is off",
     wake_waiting: "The wake word does not work yet, and is tried again until it does",
-    no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
-    which_guest: "I can't tell which VM this window shows, so I won't touch any: open it from Hyper-V Manager, or close the other VMs' windows",
     speak_answers: "Say the answers out loud",
     private_needs_local: "This window is private and a cloud model never sees private windows: add a local model to the settings to ask about it.",
     speech_language: "Language (menu, listening, replies)",
@@ -330,8 +325,6 @@ pub static ES: Strings = Strings {
     listen_for: "Escuchar",
     wake_failed: "La palabra de activación está apagada",
     wake_waiting: "La palabra de activación aún no funciona; se vuelve a intentar hasta que funcione",
-    no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
-    which_guest: "No sé qué VM muestra esta ventana, así que no toco ninguna: ábrela desde el Administrador de Hyper-V o cierra las ventanas de las otras VM",
     speak_answers: "Decir las respuestas en voz alta",
     private_needs_local: "Esta ventana es privada y un modelo en la nube nunca ve ventanas privadas: agrega un modelo local en la configuración para preguntar por ella.",
     speech_language: "Idioma (menú, escucha, respuestas)",
@@ -441,9 +434,12 @@ pub fn interface_language(setting: &str) -> Language {
         "es" | "spanish" | "español" => Language::Spanish,
         "en" | "english" | "inglés" => Language::English,
         _ => {
-            // The primary language is the low 10 bits of the LANGID; 0x0A is Spanish.
-            let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-            if id & 0x3FF == 0x0A {
+            // The locale of the messages, as gettext picks it.
+            let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_default();
+            if locale.starts_with("es") {
                 Language::Spanish
             } else {
                 Language::English

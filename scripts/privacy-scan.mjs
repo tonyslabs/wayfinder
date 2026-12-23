@@ -16,6 +16,7 @@ const RULES = [
   ["private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/],
   ["API key", /\bsk-[A-Za-z0-9_-]{20,}\b/],
+  ["Google API key", /\b(?:AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_-]{30,})/],
   [
     "personal home folder",
     /[A-Za-z]:\\{1,2}Users\\{1,2}(?!<|you\b|your\b|name\b|user\b|username\b)[\w.-]+|[A-Za-z]:\/Users\/(?!<|you\b|your\b|name\b|user\b|username\b)[\w.-]+|\/home\/(?!<|you\b|your\b|name\b|user\b|username\b|runner\b)[a-z][\w.-]+|\/Users\/(?!<|you\b|your\b|name\b|user\b|username\b)[A-Za-z][\w.-]+/,

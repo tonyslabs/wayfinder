@@ -1,27 +1,41 @@
-//! One way to read and use a window, whether it is on this PC or inside a VM.
+//! One way to read and use a window.
 //!
-//! "Teach me" and "do it" call these; a window of this PC goes to UI Automation directly (`uia`,
-//! `act`, `capture`), and a window inside a VM goes to the guest agent there (`guest`), with its
-//! rectangles already on this PC's screen.
+//! "Teach me" and "do it" call these, which go to the accessibility tree (`uia`, `act`) and to
+//! `capture`.
 
 use anyhow::Result;
 
 use crate::uia::{self, ForegroundWindow, UiElement, UiSnapshot};
-use crate::{act, capture, guest};
+use crate::{act, capture};
 
 /// The window's controls, and in its `window` the title it had once they were read.
 pub fn snapshot(window: &ForegroundWindow, max: usize) -> Result<UiSnapshot> {
-    match &window.vm {
-        Some(vm) => guest::snapshot(window, vm, max),
-        None => uia::snapshot(window.clone(), max),
-    }
+    uia::snapshot(window.clone(), max)
 }
 
 /// A picture of the window, as PNG, no side longer than `max_side`.
 pub fn picture(window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>> {
-    match &window.vm {
-        Some(vm) => guest::picture(window, vm, max_side),
-        None => capture::capture_window(window)?.fit(max_side).to_png(),
+    capture::capture_window(window)?.fit(max_side).to_png()
+}
+
+/// Where `read` and `check` look: the desktop, or a test's stand-in for it.
+trait Source {
+    fn current(&self, window: &ForegroundWindow) -> Option<ForegroundWindow>;
+    fn snapshot(&self, window: &ForegroundWindow, max: usize) -> Result<UiSnapshot>;
+    fn picture(&self, window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>>;
+}
+
+struct Desktop;
+
+impl Source for Desktop {
+    fn current(&self, window: &ForegroundWindow) -> Option<ForegroundWindow> {
+        current(window)
+    }
+    fn snapshot(&self, window: &ForegroundWindow, max: usize) -> Result<UiSnapshot> {
+        snapshot(window, max)
+    }
+    fn picture(&self, window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>> {
+        picture(window, max_side)
     }
 }
 
@@ -45,8 +59,17 @@ impl std::error::Error for OffLimits {}
 /// next, so its title is read again, and checked, right before and right after; `window` is left
 /// as it is now.
 pub fn read(window: &mut ForegroundWindow, max: usize, blocked: Blocked) -> Result<UiSnapshot> {
-    check(window, blocked)?;
-    let read = snapshot(window, max)?;
+    read_from(&Desktop, window, max, blocked)
+}
+
+fn read_from(
+    source: &dyn Source,
+    window: &mut ForegroundWindow,
+    max: usize,
+    blocked: Blocked,
+) -> Result<UiSnapshot> {
+    check_in(source, window, blocked)?;
+    let read = source.snapshot(window, max)?;
     window.title.clone_from(&read.window.title);
     match blocked(window) {
         Some(why) => Err(OffLimits(why).into()),
@@ -60,15 +83,28 @@ pub fn read_picture(
     max_side: u32,
     blocked: Blocked,
 ) -> Result<Vec<u8>> {
-    check(window, blocked)?;
-    let png = picture(window, max_side)?;
-    check(window, blocked)?;
+    read_picture_from(&Desktop, window, max_side, blocked)
+}
+
+fn read_picture_from(
+    source: &dyn Source,
+    window: &mut ForegroundWindow,
+    max_side: u32,
+    blocked: Blocked,
+) -> Result<Vec<u8>> {
+    check_in(source, window, blocked)?;
+    let png = source.picture(window, max_side)?;
+    check_in(source, window, blocked)?;
     Ok(png)
 }
 
 /// Reads the window's title and place again; an error when it is off limits by now.
 pub fn check(window: &mut ForegroundWindow, blocked: Blocked) -> Result<()> {
-    if let Some(now) = current(window) {
+    check_in(&Desktop, window, blocked)
+}
+
+fn check_in(source: &dyn Source, window: &mut ForegroundWindow, blocked: Blocked) -> Result<()> {
+    if let Some(now) = source.current(window) {
         *window = now;
     }
     match blocked(window) {
@@ -83,9 +119,6 @@ pub fn use_element(
     element: &uia::UiElement,
     text: Option<&str>,
 ) -> Result<String> {
-    if let Some(vm) = &window.vm {
-        return guest::use_element(window, vm, element, text);
-    }
     let control = act::find(window.hwnd, element)?;
     let used = match text {
         Some(text) => act::set_text(window.hwnd, &control, element, text)?,
@@ -97,9 +130,6 @@ pub fn use_element(
 /// Writes `text` at the end of what a text field holds, leaving the rest as it is; says how, for
 /// the log.
 pub fn add_text(window: &ForegroundWindow, element: &UiElement, text: &str) -> Result<String> {
-    if let Some(vm) = &window.vm {
-        return guest::add_text(window, vm, element, text);
-    }
     let control = act::find(window.hwnd, element)?;
     Ok(format!(
         "{:?}",
@@ -109,9 +139,6 @@ pub fn add_text(window: &ForegroundWindow, element: &UiElement, text: &str) -> R
 
 /// Presses a key in the window, which must be in front.
 pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> Result<()> {
-    if let Some(vm) = &window.vm {
-        return guest::press(window, vm, key);
-    }
     if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can press {key} in it");
     }
@@ -121,25 +148,19 @@ pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> 
 /// Types `text` on the keyboard into the window, which must be in front (keys of a calculation,
 /// a name to search).
 pub fn keys(window: &ForegroundWindow, text: &str) -> Result<()> {
-    if let Some(vm) = &window.vm {
-        return guest::keys(window, vm, text);
-    }
     if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can type in it");
     }
     act::type_keys(text)
 }
 
-/// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`), inside
-/// a VM by its agent. Says how, for the log.
+/// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`). Says
+/// how, for the log.
 pub fn scroll(
     window: &ForegroundWindow,
     element: Option<&UiElement>,
     down: bool,
 ) -> Result<String> {
-    if let Some(vm) = &window.vm {
-        return guest::scroll(window, vm, element, down).map(|how| format!("{how} in the VM"));
-    }
     let control = match element {
         Some(e) => Some(act::find(window.hwnd, e)?),
         None => None,
@@ -148,11 +169,8 @@ pub fn scroll(
 }
 
 /// Drags `from` onto `to`, both in `window`, with the real mouse: the window is brought to the
-/// front first, since the pointer acts on what is on top. Inside a VM, with the VM's own mouse.
+/// front first, since the pointer acts on what is on top.
 pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Result<()> {
-    if let Some(vm) = &window.vm {
-        return guest::drag(window, vm, from, to);
-    }
     if !act::bring_to_front(window.hwnd) {
         anyhow::bail!("the window did not come to the front to drag in it");
     }
@@ -160,97 +178,93 @@ pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Resu
 }
 
 /// Clicks a spot of the window with the real mouse (a step chosen from a screenshot): the window
-/// is brought to the front first, and nothing may cover the spot. Inside a VM, with the VM's own
-/// mouse.
+/// is brought to the front first, and nothing may cover the spot.
 pub fn click_at(window: &ForegroundWindow, x: i32, y: i32) -> Result<()> {
-    if let Some(vm) = &window.vm {
-        return guest::click_at(window, vm, x, y);
-    }
     if !act::bring_to_front(window.hwnd) {
         anyhow::bail!("the window did not come to the front to click in it");
     }
     act::click_at(window.hwnd, x, y)
 }
 
-/// The front window now, in the same place: this PC's, or the VM's for a window inside it.
-pub fn front(window: &ForegroundWindow) -> Option<ForegroundWindow> {
-    match &window.vm {
-        Some(vm) => guest::front_again(vm).ok(),
-        None => uia::foreground_window().ok(),
-    }
+/// The front window now.
+pub fn front() -> Option<ForegroundWindow> {
+    uia::foreground_window().ok()
 }
 
 /// The window as it is now (where it is, and its title), or `None` when it is gone.
 pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
-    match &window.vm {
-        Some(vm) => guest::current(window, vm),
-        None => {
-            if !uia::is_window(window.hwnd) {
-                return None;
-            }
-            Some(uia::window(window.hwnd).unwrap_or_else(|_| window.clone()))
-        }
+    if !uia::is_window(window.hwnd) {
+        return None;
     }
+    Some(uia::window(window.hwnd).unwrap_or_else(|_| window.clone()))
 }
 
-/// The control under a point of this PC's screen, inside `vm` when given: (name, kind, is a
-/// control, its top-level window).
-pub fn element_at(vm: Option<&guest::Vm>, x: i32, y: i32) -> Result<(String, String, bool, isize)> {
-    match vm {
-        Some(vm) => guest::element_at(vm, x, y),
-        None => {
-            let (element, root) = uia::element_at(x, y)?;
-            Ok((
-                element.name,
-                uia::kind_name(element.control_type).to_string(),
-                uia::is_control(element.control_type),
-                root,
-            ))
-        }
-    }
+/// The control under a point of the screen: (name, kind, is a control, its top-level window).
+pub fn element_at(x: i32, y: i32) -> Result<(String, String, bool, isize)> {
+    let (element, root) = uia::element_at(x, y)?;
+    Ok((
+        element.name,
+        uia::kind_name(element.control_type).to_string(),
+        uia::is_control(element.control_type),
+        root,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_MESSAGE, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    };
-    use windows::core::w;
+    use crate::uia::Rect;
+
+    /// A window that no screen shows, whose title the test changes.
+    struct Tab(RefCell<String>);
+
+    impl Source for Tab {
+        fn current(&self, window: &ForegroundWindow) -> Option<ForegroundWindow> {
+            Some(ForegroundWindow {
+                title: self.0.borrow().clone(),
+                ..window.clone()
+            })
+        }
+        fn snapshot(&self, window: &ForegroundWindow, _: usize) -> Result<UiSnapshot> {
+            Ok(UiSnapshot {
+                window: self.current(window).unwrap(),
+                elements: Vec::new(),
+                values: Vec::new(),
+                unread: Vec::new(),
+                total: 0,
+                took_ms: 0,
+            })
+        }
+        fn picture(&self, _: &ForegroundWindow, _: u32) -> Result<Vec<u8>> {
+            Ok(vec![1])
+        }
+    }
 
     #[test]
     fn a_tab_that_goes_to_a_blocked_page_is_not_read() {
-        // A window that no screen shows, with the title of a page.
-        let tab = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("Weather - Browser"),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                100,
-                100,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .unwrap();
-        let mut window = uia::window(tab.0 as isize).unwrap();
+        let tab = Tab(RefCell::new("Weather - Browser".into()));
+        let mut window = ForegroundWindow {
+            hwnd: 1,
+            title: "Weather - Browser".into(),
+            process: "browser".into(),
+            app: "browser".into(),
+            rect: Rect::default(),
+        };
         let blocked = |w: &ForegroundWindow| w.title.contains("Bank").then(|| "blocked".into());
-        assert!(check(&mut window, &blocked).is_ok());
+        assert!(check_in(&tab, &mut window, &blocked).is_ok());
         // The same window goes to another page.
-        unsafe { SetWindowTextW(tab, w!("My Bank - Browser")) }.unwrap();
+        *tab.0.borrow_mut() = "My Bank - Browser".into();
         let why = |e: anyhow::Error| e.downcast_ref::<OffLimits>().map(|o| o.0.clone());
         let before = window.clone();
-        let read = read(&mut window, 80, &blocked).err().unwrap();
+        let read = read_from(&tab, &mut window, 80, &blocked).err().unwrap();
         assert_eq!(why(read).as_deref(), Some("blocked"));
         assert_eq!(window.title, "My Bank - Browser");
         let mut window = before;
-        let picture = read_picture(&mut window, 800, &blocked).err().unwrap();
+        let picture = read_picture_from(&tab, &mut window, 800, &blocked)
+            .err()
+            .unwrap();
         assert_eq!(why(picture).as_deref(), Some("blocked"));
-        let _ = unsafe { DestroyWindow(tab) };
     }
 }

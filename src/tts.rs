@@ -31,15 +31,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::{info, warn};
-use windows::Media::SpeechSynthesis::SpeechSynthesizer;
-use windows::Storage::Streams::DataReader;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{HSTRING, PCWSTR};
 
 use crate::brain::Language;
 use crate::config::{self, VoiceConfig};
 use crate::logged;
+use crate::platform::audio;
 use crate::servers::Running;
 
 /// The Kokoro server's script, written next to the data on first use.
@@ -69,7 +65,7 @@ pub fn kokoro_script() -> Result<PathBuf> {
 // ---------------------------------------------------------------------------------------------
 // Playing
 
-/// The sound playing now: `PlaySound` reads it from memory while it plays.
+/// The sound playing now, kept while it plays.
 static PLAYING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// Counts the calls to `stop`: a reply asked for before the last one is not said, or not finished.
 static STOPS: AtomicU64 = AtomicU64::new(0);
@@ -187,28 +183,21 @@ fn play(wav: Vec<u8>, stops: u64) -> Option<Instant> {
     }
     // A little past its length, so the next part does not cut off its last sound.
     let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
-    *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
-        *playing = wav;
-        let _ = PlaySoundW(
-            PCWSTR(playing.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
+    audio::stop();
+    *playing = wav;
+    if let Err(e) = audio::play(&playing, false) {
+        warn!("{e:#}");
+        return None;
     }
+    *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
     Some(ends)
 }
 
 /// Plays a WAV file held in memory and returns when it ends.
 pub fn play_and_wait(wav: &[u8]) {
     stop();
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(wav.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_NODEFAULT,
-        );
+    if let Err(e) = audio::play(wav, true) {
+        warn!("{e:#}");
     }
 }
 
@@ -219,73 +208,44 @@ pub fn stop() {
     STOPS.fetch_add(1, Ordering::SeqCst);
     FINISHED.fetch_max(ASKED.load(Ordering::SeqCst), Ordering::SeqCst);
     *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
-    }
+    audio::stop();
 }
 
 // ---------------------------------------------------------------------------------------------
 // Making the sound
 
-/// The voices installed in Windows: (name, language).
+/// The voices installed in the system: (name, language).
 pub fn windows_voices() -> Result<Vec<(String, String)>> {
-    let mut voices = Vec::new();
-    for voice in SpeechSynthesizer::AllVoices()? {
-        voices.push((
-            voice.DisplayName()?.to_string_lossy(),
-            voice.Language()?.to_string_lossy(),
-        ));
-    }
-    Ok(voices)
+    audio::voices()
 }
 
-/// A Windows voice for the language: the first whose name contains `wanted`, or the first for the
-/// language.
-fn windows_voice(
-    lang: Language,
-    wanted: &str,
-) -> Result<Option<windows::Media::SpeechSynthesis::VoiceInformation>> {
+/// An installed voice for the language: the first whose name contains `wanted`, or the first for
+/// the language.
+fn windows_voice(lang: Language, wanted: &str) -> Result<Option<String>> {
     let prefix = match lang {
         Language::English => "en",
         Language::Spanish => "es",
     };
     let wanted = wanted.to_lowercase();
     let mut first = None;
-    for voice in SpeechSynthesizer::AllVoices()? {
-        let tag = voice.Language()?.to_string_lossy().to_lowercase();
-        if !tag.starts_with(prefix) {
+    for (name, tag) in audio::voices()? {
+        if !tag.to_lowercase().starts_with(prefix) {
             continue;
         }
-        let name = voice.DisplayName()?.to_string_lossy().to_lowercase();
-        if !wanted.is_empty() && name.contains(&wanted) {
-            return Ok(Some(voice));
+        if !wanted.is_empty() && name.to_lowercase().contains(&wanted) {
+            return Ok(Some(name));
         }
-        if first.is_none() {
-            first = Some(voice);
-        }
+        first.get_or_insert(name);
     }
     Ok(first)
 }
 
-/// The sentence in a Windows voice, as WAV; `None` when Windows has no voice for the language.
+/// The sentence in an installed voice, as WAV; `None` when there is none for the language.
 pub fn windows_wav(text: &str, lang: Language, voice: &str, speed: f32) -> Result<Option<Vec<u8>>> {
     let Some(voice) = windows_voice(lang, voice)? else {
         return Ok(None);
     };
-    let synth = SpeechSynthesizer::new()?;
-    synth.SetVoice(&voice)?;
-    synth
-        .Options()?
-        .SetSpeakingRate(f64::from(speed.clamp(0.5, 3.0)))?;
-    let stream = synth
-        .SynthesizeTextToStreamAsync(&HSTRING::from(text))?
-        .join()?;
-    let size = stream.Size()? as u32;
-    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-    reader.LoadAsync(size)?.join()?;
-    let mut wav = vec![0u8; size as usize];
-    reader.ReadBytes(&mut wav)?;
-    Ok(Some(wav))
+    audio::synthesize(text, &voice, speed.clamp(0.5, 3.0)).map(Some)
 }
 
 /// A voice the menu offers.
@@ -529,11 +489,11 @@ pub fn kokoro_wav(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|kind| kind.contains("mpeg"));
     let sound = reply.body_mut().read_to_vec()?;
-    // An online voice comes as MP3, which PlaySound does not play.
+    // An online voice comes as MP3, which the player does not take.
     if mp3 { mp3_to_wav(sound) } else { Ok(sound) }
 }
 
-/// Decodes an MP3 (an online voice's reply) into a WAV that `PlaySound` plays.
+/// Decodes an MP3 (an online voice's reply) into a WAV.
 pub fn mp3_to_wav(mp3: Vec<u8>) -> Result<Vec<u8>> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -836,9 +796,6 @@ impl Speaker {
 }
 
 fn speak_replies(rx: Receiver<Say>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     // What the user was already told about each voice picked.
     let mut told: Vec<(String, Fallback)> = Vec::new();
     let mut pending: Option<Say> = None;
@@ -1272,10 +1229,7 @@ mod tests {
     fn a_kokoro_server_that_ended_is_not_waited_for() {
         let started = Instant::now();
         let made = say_with("http://127.0.0.1:9", |port| {
-            let mut child = std::process::Command::new("cmd")
-                .args(["/C", "exit", "1"])
-                .spawn()
-                .unwrap();
+            let mut child = std::process::Command::new("false").spawn().unwrap();
             let running = Running::started(&child, port, Some(Instant::now())).unwrap();
             child.wait().unwrap();
             running
@@ -1307,8 +1261,8 @@ mod tests {
             seen.fetch_or(asked.head.starts_with("post"), Ordering::SeqCst);
             crate::stub::json(out, 200, "{}");
         });
-        let mut child = std::process::Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();

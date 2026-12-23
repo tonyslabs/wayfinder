@@ -12,38 +12,37 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    ExpandCollapseState_Collapsed, ExpandCollapseState_PartiallyExpanded, IUIAutomation,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    TreeScope_Descendants, TreeScope_Subtree, UIA_ControlTypePropertyId, UIA_E_TIMEOUT,
-    UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_IsScrollPatternAvailablePropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-};
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, ES_MULTILINE, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId,
-    IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, WM_GETTEXTLENGTH, WindowFromPoint,
-};
-use windows::core::{BSTR, HRESULT};
 
-use crate::uia::{Rect, USE_LIMIT, UiElement, automation, check_responding, control_type_id};
+use crate::platform::a11y::{self, Answer, Ask, Control, Scroller};
+use crate::platform::desktop;
+use crate::platform::input::{self, Input};
+use crate::uia::{
+    Rect, USE_LIMIT, UiElement, check_responding, control_type_id, treated_as_password,
+};
+
+/// A key, by the code the whole of Wayfinder uses (Windows' virtual-key codes, which the
+/// platform maps to its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key(pub u16);
+
+pub const VK_BACK: Key = Key(0x08);
+pub const VK_TAB: Key = Key(0x09);
+pub const VK_RETURN: Key = Key(0x0D);
+pub const VK_SHIFT: Key = Key(0x10);
+pub const VK_CONTROL: Key = Key(0x11);
+pub const VK_MENU: Key = Key(0x12);
+pub const VK_ESCAPE: Key = Key(0x1B);
+pub const VK_SPACE: Key = Key(0x20);
+pub const VK_PRIOR: Key = Key(0x21);
+pub const VK_NEXT: Key = Key(0x22);
+pub const VK_END: Key = Key(0x23);
+pub const VK_HOME: Key = Key(0x24);
+pub const VK_LEFT: Key = Key(0x25);
+pub const VK_UP: Key = Key(0x26);
+pub const VK_RIGHT: Key = Key(0x27);
+pub const VK_DOWN: Key = Key(0x28);
+pub const VK_INSERT: Key = Key(0x2D);
+pub const VK_DELETE: Key = Key(0x2E);
 
 /// How a control was used, for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,58 +63,35 @@ pub enum Used {
 /// Whether a control took what it was asked to do. No answer in time counts: the control has the
 /// request and is busy with it (a button that opens a dialog may answer when the dialog closes),
 /// and asking in another way would be a second click.
-fn took(asked: windows::core::Result<()>) -> bool {
-    match asked {
-        Ok(()) => true,
-        Err(e) => e.code() == HRESULT(UIA_E_TIMEOUT as i32),
+fn took(answer: Answer) -> bool {
+    match answer {
+        Answer::Done | Answer::TimedOut => true,
+        Answer::Failed => false,
     }
 }
 
 /// The live control behind an element of a snapshot: same kind and name, closest to where it was.
-pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> {
+pub fn find(window: isize, element: &UiElement) -> Result<Control> {
     check_responding(window)?;
-    unsafe {
-        let automation = automation(USE_LIMIT)?;
-        let root = automation
-            .ElementFromHandle(HWND(window as *mut _))
-            .context("the window is gone")?;
-        let kind = automation.CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(control_type_id(element.kind)),
-        )?;
-        let condition = if element.whole_name().is_empty() {
-            kind
-        } else {
-            let name = automation.CreatePropertyCondition(
-                UIA_NamePropertyId,
-                &VARIANT::from(BSTR::from(element.whole_name())),
-            )?;
-            automation.CreateAndCondition(&kind, &name)?
-        };
-        let found = root.FindAll(TreeScope_Descendants, &condition)?;
-        let (cx, cy) = element.rect.center();
-        let mut best: Option<(i64, IUIAutomationElement)> = None;
-        for i in 0..found.Length().unwrap_or(0) {
-            let Ok(candidate) = found.GetElement(i) else {
-                continue;
-            };
-            let rect = candidate
-                .CurrentBoundingRectangle()
-                .map(Rect::from)
-                .unwrap_or_default();
-            let (x, y) = rect.center();
-            let distance = (i64::from(x - cx)).pow(2) + (i64::from(y - cy)).pow(2);
-            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
-                best = Some((distance, candidate));
-            }
-        }
-        best.map(|(_, e)| e).ok_or_else(|| {
+    let found = a11y::find_all(
+        window,
+        control_type_id(element.kind),
+        element.whole_name(),
+        USE_LIMIT,
+    )?;
+    let (cx, cy) = element.rect.center();
+    found
+        .into_iter()
+        .min_by_key(|candidate| {
+            let (x, y) = candidate.rect().unwrap_or_default().center();
+            (i64::from(x - cx)).pow(2) + (i64::from(y - cy)).pow(2)
+        })
+        .ok_or_else(|| {
             anyhow::Error::new(Gone(format!(
                 "{} \"{}\" is no longer there",
                 element.kind, element.name
             )))
         })
-    }
 }
 
 /// A control that was in the window when it was read, and is not when it is used: the window
@@ -144,248 +120,118 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Brings a top-level window to the front, restoring it when it is minimized. Windows lets a
-/// program in the background take the front only in some cases, so the usual ways are tried in
-/// turn: asking, then asking joined to the input of the window in front, then the switch Alt+Tab
-/// makes. None of them sends input, so the user's mouse and keyboard are left alone.
+/// Brings a top-level window to the front, restoring it when it is minimized; whether it is
+/// there. No input is sent, so the user's mouse and keyboard are left alone.
 pub fn bring_to_front(window: isize) -> bool {
-    unsafe {
-        let hwnd = HWND(window as *mut _);
-        let in_front = || GetForegroundWindow() == hwnd;
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        if SetForegroundWindow(hwnd).as_bool() && in_front() {
-            return true;
-        }
-        let front = GetForegroundWindow();
-        let front_thread = GetWindowThreadProcessId(front, None);
-        let this_thread = GetCurrentThreadId();
-        let joined = front_thread != 0
-            && front_thread != this_thread
-            && AttachThreadInput(this_thread, front_thread, true).as_bool();
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        if joined {
-            let _ = AttachThreadInput(this_thread, front_thread, false);
-        }
-        if in_front() {
-            return true;
-        }
-        SwitchToThisWindow(hwnd, true);
-        in_front()
-    }
+    desktop::bring_to_front(window)
 }
 
 /// Scrolls a page down or up: in `control` (or the nearest container of it that scrolls), or else
-/// in the window's largest area that scrolls. Through UI Automation's scroll pattern, so the
-/// mouse does not move; a window without one gets Page Down / Page Up, when it is in front.
-/// Says how, for the log.
-pub fn scroll(
-    window: isize,
-    control: Option<&IUIAutomationElement>,
-    down: bool,
-) -> Result<&'static str> {
-    unsafe {
-        let automation = automation(USE_LIMIT)?;
-        let target = match control {
-            Some(c) => scrollable_around(&automation, c),
-            None => largest_scrollable(&automation, window)?,
-        };
-        let amount = if down {
-            ScrollAmount_LargeIncrement
-        } else {
-            ScrollAmount_LargeDecrement
-        };
-        if let Some(p) = target
-            && took(p.Scroll(ScrollAmount_NoAmount, amount))
-        {
-            return Ok("the scroll pattern");
-        }
-        if GetForegroundWindow().0 as isize != window {
-            bail!("bring the window to the front so I can scroll in it");
-        }
-        press(if down { VK_NEXT } else { VK_PRIOR })?;
-        Ok("Page Down / Page Up")
+/// in the window's largest area that scrolls. Through the accessibility tree, so the mouse does
+/// not move; a window without one gets Page Down / Page Up, when it is in front. Says how, for
+/// the log.
+pub fn scroll(window: isize, control: Option<&Control>, down: bool) -> Result<&'static str> {
+    let target = match control {
+        Some(c) => c.scrollable_around(),
+        None => largest_scrollable(window)?,
+    };
+    if let Some(p) = target
+        && took(p.scroll(down))
+    {
+        return Ok("the scroll pattern");
     }
-}
-
-/// The element's scroll pattern, when it scrolls up and down.
-unsafe fn vertical(element: &IUIAutomationElement) -> Option<IUIAutomationScrollPattern> {
-    unsafe {
-        let p = element
-            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-            .ok()?;
-        p.CurrentVerticallyScrollable().ok()?.as_bool().then_some(p)
+    if !has_focus(window) {
+        bail!("bring the window to the front so I can scroll in it");
     }
-}
-
-/// The control itself or the nearest of its containers that scrolls up and down.
-unsafe fn scrollable_around(
-    automation: &IUIAutomation,
-    control: &IUIAutomationElement,
-) -> Option<IUIAutomationScrollPattern> {
-    unsafe {
-        let walker = automation.ControlViewWalker().ok()?;
-        let mut element = control.clone();
-        for _ in 0..12 {
-            if let Some(p) = vertical(&element) {
-                return Some(p);
-            }
-            element = walker.GetParentElement(&element).ok()?;
-        }
-        None
-    }
+    press(if down { VK_NEXT } else { VK_PRIOR })?;
+    Ok("Page Down / Page Up")
 }
 
 /// The window's largest area that scrolls up and down: the page, the list, the document.
-unsafe fn largest_scrollable(
-    automation: &IUIAutomation,
-    window: isize,
-) -> Result<Option<IUIAutomationScrollPattern>> {
-    unsafe {
-        let root = automation
-            .ElementFromHandle(HWND(window as *mut _))
-            .context("the window is gone")?;
-        let condition = automation.CreatePropertyCondition(
-            UIA_IsScrollPatternAvailablePropertyId,
-            &VARIANT::from(true),
-        )?;
-        let found = root.FindAll(TreeScope_Subtree, &condition)?;
-        let mut best: Option<(i64, IUIAutomationScrollPattern)> = None;
-        for i in 0..found.Length().unwrap_or(0) {
-            let Ok(element) = found.GetElement(i) else {
-                continue;
-            };
-            let Some(p) = vertical(&element) else {
-                continue;
-            };
-            let r = element
-                .CurrentBoundingRectangle()
-                .map(Rect::from)
-                .unwrap_or_default();
-            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
-            if best.as_ref().is_none_or(|(a, _)| area > *a) {
-                best = Some((area, p));
-            }
-        }
-        Ok(best.map(|(_, p)| p))
-    }
+fn largest_scrollable(window: isize) -> Result<Option<Scroller>> {
+    Ok(a11y::scrollables(window, USE_LIMIT)?
+        .into_iter()
+        .max_by_key(|(r, _)| i64::from(r.width()) * i64::from(r.height()))
+        .map(|(_, scroller)| scroller))
 }
 
-/// Whether a control is a password field: Wayfinder never types into one.
-pub fn is_password(control: &IUIAutomationElement) -> bool {
-    unsafe { control.CurrentIsPassword().map(|b| b.as_bool()) }.unwrap_or(false)
+/// Whether a control is a password field: Wayfinder never types into one. One that does not say
+/// counts as one.
+pub fn is_password(control: &Control) -> bool {
+    treated_as_password(control.password())
 }
 
 /// Uses a control the way a click would: invoke a button, select a tab or list item, toggle a
 /// checkbox, open a menu. Falls back to a real click at its centre.
-pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
-    unsafe {
-        if let Ok(p) =
-            control.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            && took(p.Invoke())
-        {
-            return Ok(Used::Invoke);
+pub fn activate(window: isize, control: &Control) -> Result<Used> {
+    for (what, used) in [
+        (Ask::Invoke, Used::Invoke),
+        (Ask::Select, Used::Select),
+        (Ask::Toggle, Used::Toggle),
+    ] {
+        if took(control.ask(what)) {
+            return Ok(used);
         }
-        if let Ok(p) = control
-            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            && took(p.Select())
-        {
-            return Ok(Used::Select);
-        }
-        if let Ok(p) =
-            control.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            && took(p.Toggle())
-        {
-            return Ok(Used::Toggle);
-        }
-        if let Ok(p) = control
-            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-        {
-            let state = p.CurrentExpandCollapseState().unwrap_or_default();
-            let collapsed = state == ExpandCollapseState_Collapsed
-                || state == ExpandCollapseState_PartiallyExpanded;
-            if collapsed && took(p.Expand()) {
-                return Ok(Used::Expand);
-            }
-            if !collapsed && took(p.Collapse()) {
-                return Ok(Used::Collapse);
-            }
-        }
-        if let Ok(p) = control.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-            UIA_LegacyIAccessiblePatternId,
-        ) && !p
-            .CurrentDefaultAction()
-            .map(|a| a.is_empty())
-            .unwrap_or(true)
-            && took(p.DoDefaultAction())
-        {
-            return Ok(Used::DefaultAction);
-        }
-        let rect = control
-            .CurrentBoundingRectangle()
-            .map(Rect::from)
-            .unwrap_or_default();
-        let (x, y) = rect.center();
-        click_at(window, x, y)?;
-        Ok(Used::Click)
     }
+    if let Some(collapsed) = control.is_collapsed() {
+        let (what, used) = if collapsed {
+            (Ask::Expand, Used::Expand)
+        } else {
+            (Ask::Collapse, Used::Collapse)
+        };
+        if took(control.ask(what)) {
+            return Ok(used);
+        }
+    }
+    if took(control.ask(Ask::DefaultAction)) {
+        return Ok(Used::DefaultAction);
+    }
+    let (x, y) = control
+        .rect()
+        .context("the control has no place on the screen")?
+        .center();
+    click_at(window, x, y)?;
+    Ok(Used::Click)
 }
 
 /// Puts `text` into an edit control, replacing what is there.
-pub fn set_text(
-    window: isize,
-    control: &IUIAutomationElement,
-    element: &UiElement,
-    text: &str,
-) -> Result<Used> {
+pub fn set_text(window: isize, control: &Control, element: &UiElement, text: &str) -> Result<Used> {
     if is_password(control) {
         bail!(NO_PASSWORDS);
     }
-    let web = framework(control) == WEB;
+    let web = control.is_web();
     // In a web page or a web-view app the page's own editor never hears of a text put in
-    // through UI Automation: the box shows it, but Send sends what the editor had (a draft,
-    // or nothing). There the text is typed, as a person would.
-    if !web
-        && let Some(p) = writable_value(control)
-        && took(unsafe { p.SetValue(&BSTR::from(text)) })
-    {
+    // through the accessibility tree: the box shows it, but Send sends what the editor had (a
+    // draft, or nothing). There the text is typed, as a person would.
+    if !web && control.is_writable() && took(control.set_value(text)) {
         return Ok(Used::SetValue);
     }
-    // No Value pattern, or a web page: focus the control and type, after selecting what is there.
+    // It cannot be written, or a web page: focus the control and type, after selecting what is
+    // there.
     let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
-    send(&[key(VIRTUAL_KEY(0x11), false), key(VIRTUAL_KEY(0x41), false)])?; // Ctrl+A
-    send(&[key(VIRTUAL_KEY(0x41), true), key(VIRTUAL_KEY(0x11), true)])?;
+    send(&[key(VK_CONTROL, false), key(Key(0x41), false)])?; // Ctrl+A
+    send(&[key(Key(0x41), true), key(VK_CONTROL, true)])?;
     type_lines(text, line_break)?;
     Ok(Used::Typed)
 }
 
 /// Puts `text` at the end of what a text field holds, whatever that is, leaving it as it is.
-pub fn add_text(
-    window: isize,
-    control: &IUIAutomationElement,
-    element: &UiElement,
-    text: &str,
-) -> Result<Used> {
+pub fn add_text(window: isize, control: &Control, element: &UiElement, text: &str) -> Result<Used> {
     if is_password(control) {
         bail!(NO_PASSWORDS);
     }
-    let web = framework(control) == WEB;
-    // Windows' own text boxes and rich text boxes (Notepad's too) take it as a message: no keys,
-    // no formatting lost, and Ctrl+Z takes it back.
-    let own = unsafe { control.CurrentNativeWindowHandle() }.unwrap_or_default();
-    if !web && append(own, text) {
+    let web = control.is_web();
+    // Native text boxes may take it with no keys and no formatting lost.
+    if !web && control.append(text) {
         return Ok(Used::Added);
     }
     // Another plain text box (not a document, which may be formatted) takes its whole text.
     if !web
         && element.kind == "edit"
-        && let Some(p) = writable_value(control)
-        && let Ok(now) = unsafe { p.CurrentValue() }
-        && let whole = format!("{}{text}", String::from_utf16_lossy(&now))
-        && took(unsafe { p.SetValue(&BSTR::from(whole)) })
+        && control.is_writable()
+        && let Some(now) = control.value()
+        && took(control.set_value(&format!("{now}{text}")))
     {
         return Ok(Used::SetValue);
     }
@@ -399,8 +245,6 @@ pub fn add_text(
 /// Why nothing is typed into a password field.
 pub const NO_PASSWORDS: &str = "that is a password field; Wayfinder never types into one";
 
-/// What UI Automation calls the framework of web pages and web-view apps.
-const WEB: &str = "Chrome";
 /// The key that goes to the end of a text.
 pub const TEXT_END: &str = "ctrl+end";
 /// The key that breaks a line without sending: chats send with Enter, and break with this.
@@ -409,25 +253,19 @@ pub const SOFT_BREAK: &str = "shift+enter";
 /// How a line break is typed in a field, or `None` when it cannot be without sending or
 /// submitting what is there: only a document, or a web field that says it takes several lines,
 /// has them, and even there Enter alone may send.
-fn line_break(framework: &str, kind: &str, multiline: bool) -> Option<&'static str> {
-    let takes_lines = if framework == WEB {
-        multiline
-    } else {
-        kind == "document"
-    };
+fn line_break(web: bool, kind: &str, multiline: bool) -> Option<&'static str> {
+    let takes_lines = if web { multiline } else { kind == "document" };
     takes_lines.then_some(SOFT_BREAK)
 }
 
 /// `line_break` for the control `text` is about to be typed into; an error when the text needs
 /// one and the control takes none.
 fn typed_line_break(
-    control: &IUIAutomationElement,
+    control: &Control,
     element: &UiElement,
     text: &str,
 ) -> Result<Option<&'static str>> {
-    let multiline = unsafe { control.CurrentAriaProperties() }
-        .is_ok_and(|p| String::from_utf16_lossy(&p).contains("multiline=true"));
-    let line_break = line_break(&framework(control), element.kind, multiline);
+    let line_break = line_break(control.is_web(), element.kind, control.is_multiline());
     if line_break.is_none() && has_line_break(text) {
         return Err(one_line(element.kind, &element.name));
     }
@@ -465,145 +303,45 @@ pub fn one_line(kind: &str, name: &str) -> anyhow::Error {
     )))
 }
 
-fn framework(control: &IUIAutomationElement) -> String {
-    unsafe { control.CurrentFrameworkId() }
-        .map(|f| String::from_utf16_lossy(&f))
-        .unwrap_or_default()
-}
-
-/// The control's Value pattern, when it can be written.
-fn writable_value(control: &IUIAutomationElement) -> Option<IUIAutomationValuePattern> {
-    unsafe {
-        let p = control
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .ok()?;
-        (!p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)).then_some(p)
-    }
-}
-
-/// Puts `text` at the end of one of Windows' own text boxes (`Edit`, `RICHEDIT50W`, Notepad's
-/// `RichEditD2DPT`, a .NET form's), with the messages every one of them takes. False when the
-/// window is not one, does not answer, or has no more text than before (it is full), and for
-/// several lines in a box of one, which would keep the first only. One that takes the text and
-/// then answers late counts as done, as in `took`: another way would add it twice.
-fn append(own: HWND, text: &str) -> bool {
-    unsafe {
-        if own.is_invalid() {
-            return false;
-        }
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(own, &mut class).max(0) as usize;
-        let edits = String::from_utf16_lossy(&class[..n])
-            .to_lowercase()
-            .contains("edit");
-        let style = GetWindowLongW(own, GWL_STYLE);
-        if !edits || style & ES_READONLY != 0 || (style & ES_MULTILINE == 0 && has_line_break(text))
-        {
-            return false;
-        }
-        let ask = |message: u32, w: usize, l: isize| {
-            let mut answer = 0usize;
-            let done = SendMessageTimeoutW(
-                own,
-                message,
-                WPARAM(w),
-                LPARAM(l),
-                SMTO_ABORTIFHUNG,
-                2000,
-                Some(&mut answer),
-            );
-            (done.0 != 0).then_some(answer)
-        };
-        let Some(end) = ask(WM_GETTEXTLENGTH, 0, 0) else {
-            return false;
-        };
-        let text: Vec<u16> = lines(text)
-            .collect::<Vec<_>>()
-            .join("\r\n")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        ask(EM_SETSEL, end, end as isize).is_some()
-            && (ask(EM_REPLACESEL, 1, text.as_ptr() as isize).is_none()
-                || ask(WM_GETTEXTLENGTH, 0, 0).is_none_or(|now| now > end))
-    }
-}
-
 /// Gives a field the keyboard, to type into it. A web page's field gets the caret from a click,
 /// the way a person gives it (the click also makes its window the one in front); other fields
 /// from UI Automation.
-fn focus_to_type(window: isize, control: &IUIAutomationElement, web: bool) -> Result<()> {
-    unsafe {
-        let rect = control
-            .CurrentBoundingRectangle()
-            .map(Rect::from)
-            .unwrap_or_default();
-        let clicked = web && !rect.is_empty() && {
-            let (x, y) = rect.center();
-            click_at(window, x, y).is_ok()
-        };
-        if !clicked {
-            control
-                .SetFocus()
-                .context("the field does not take the focus")?;
-        }
+fn focus_to_type(window: isize, control: &Control, web: bool) -> Result<()> {
+    let rect: Rect = control.rect().unwrap_or_default();
+    let clicked = web && !rect.is_empty() && {
+        let (x, y) = rect.center();
+        click_at(window, x, y).is_ok()
+    };
+    if !clicked {
+        control
+            .focus()
+            .context("the field does not take the focus")?;
+    }
+    std::thread::sleep(FOCUS_SETTLE);
+    // Keys go to the window with the keyboard focus, so that is what is checked.
+    if !has_focus(window) {
+        log::info!("before typing, another window is in front; bringing this one forward");
+        bring_to_front(window);
+        let _ = control.focus();
         std::thread::sleep(FOCUS_SETTLE);
-        // Keys go to the window with the keyboard focus, so that is what is checked.
-        if !has_focus(window) {
-            log::info!(
-                "before typing, another window is in front ({}); bringing this one forward",
-                front_label(window)
-            );
-            bring_to_front(window);
-            let _ = control.SetFocus();
-            std::thread::sleep(FOCUS_SETTLE);
-        }
-        if !has_focus(window) {
-            log::info!("still in front: {}", front_label(window));
-            bail!("the window has to be in front to type into it");
-        }
+    }
+    if !has_focus(window) {
+        bail!("the window has to be in front to type into it");
     }
     Ok(())
 }
 
 /// Whether `window` has the keyboard: it is the window in front.
 fn has_focus(window: isize) -> bool {
-    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT).0 as isize == window }
+    desktop::foreground().is_ok_and(|w| w.hwnd == window)
 }
 
 /// How long a field takes to show the caret after a click or a focus.
 pub const FOCUS_SETTLE: Duration = Duration::from_millis(150);
 
-/// The window in front, for the log: its class, and whether it is the same app as `window` (no
-/// title: it may be private).
-fn front_label(window: isize) -> String {
-    unsafe {
-        let front = GetForegroundWindow();
-        if front.is_invalid() {
-            return "none".into();
-        }
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(front, &mut class).max(0) as usize;
-        let pid = |h: HWND| {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            pid
-        };
-        let same = pid(front) == pid(HWND(window as *mut _));
-        format!(
-            "class \"{}\", {} app",
-            String::from_utf16_lossy(&class[..n]),
-            if same { "the same" } else { "another" }
-        )
-    }
-}
-
 /// Whether the point shows `window` (nothing else on top of it there).
 fn covers(window: isize, x: i32, y: i32) -> bool {
-    unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        GetAncestor(hit, GA_ROOT).0 as isize == window
-    }
+    desktop::window_at(x, y) == Some(window)
 }
 
 /// A real left click at a screen point of `window`, only if the window is what is there.
@@ -612,9 +350,9 @@ pub fn click_at(window: isize, x: i32, y: i32) -> Result<()> {
         bail!("something covers that spot; bring the window to the front and ask again");
     }
     send(&[
-        mouse_at(x, y, MOUSEEVENTF_MOVE),
-        mouse_at(x, y, MOUSEEVENTF_LEFTDOWN),
-        mouse_at(x, y, MOUSEEVENTF_LEFTUP),
+        Input::Move { x, y },
+        Input::Button { x, y, up: false },
+        Input::Button { x, y, up: true },
     ])
 }
 
@@ -629,31 +367,42 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
     if !covers(window, from.0, from.1) || !covers(window, to.0, to.1) {
         bail!("something covers that spot; bring the window to the front and ask again");
     }
-    let mut before = POINT::default();
-    let had = unsafe { GetCursorPos(&mut before) }.is_ok();
+    let before = input::pointer();
     let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+    let release = Input::Button {
+        x: to.0,
+        y: to.1,
+        up: true,
+    };
     let result = (|| -> Result<()> {
-        send(&[mouse_at(from.0, from.1, MOUSEEVENTF_MOVE)])?;
+        send(&[Input::Move {
+            x: from.0,
+            y: from.1,
+        }])?;
         pause(40);
-        send(&[mouse_at(from.0, from.1, MOUSEEVENTF_LEFTDOWN)])?;
+        send(&[Input::Button {
+            x: from.0,
+            y: from.1,
+            up: false,
+        }])?;
         pause(80);
         for i in 1..=DRAG_MOVES {
             let (x, y) = between(from, to, i, DRAG_MOVES);
-            send(&[mouse_at(x, y, MOUSEEVENTF_MOVE)])?;
+            send(&[Input::Move { x, y }])?;
             pause(16);
         }
         pause(120);
-        send(&[mouse_at(to.0, to.1, MOUSEEVENTF_LEFTUP)])
+        send(&[release])
     })();
     if result.is_err() {
         // Never leave the button down.
-        let _ = send(&[mouse_at(to.0, to.1, MOUSEEVENTF_LEFTUP)]);
+        let _ = send(&[release]);
     }
-    if had {
+    if let Some((x, y)) = before {
         pause(60);
-        // As input like the rest (not `SetCursorPos`), so the hook that pauses a task on the
-        // user's own input knows it for Wayfinder's.
-        let _ = send(&[mouse_at(before.x, before.y, MOUSEEVENTF_MOVE)]);
+        // As input like the rest, so the watch that pauses a task on the user's own input knows
+        // it for Wayfinder's.
+        let _ = send(&[Input::Move { x, y }]);
     }
     result
 }
@@ -666,35 +415,11 @@ fn between(from: (i32, i32), to: (i32, i32), i: i32, n: i32) -> (i32, i32) {
     )
 }
 
-/// What Wayfinder's input carries in `dwExtraInfo`, for its own hooks: "WFND".
+/// What Wayfinder's input carries, for its own watches to know it: "WFND".
 pub const OWN_INPUT: usize = 0x5746_4E44;
 
-/// A mouse event at a screen point, in the absolute coordinates `SendInput` takes.
-fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
-        )
-    };
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32,
-                dy: ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32,
-                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
-                dwExtraInfo: OWN_INPUT,
-                ..Default::default()
-            },
-        },
-    }
-}
-
 /// The keys "do it" may press, by the names the model uses.
-pub fn key_named(name: &str) -> Option<VIRTUAL_KEY> {
+pub fn key_named(name: &str) -> Option<Key> {
     Some(match name.trim().to_lowercase().as_str() {
         "enter" | "return" => VK_RETURN,
         "tab" => VK_TAB,
@@ -717,7 +442,7 @@ pub fn key_named(name: &str) -> Option<VIRTUAL_KEY> {
             if !(1..=12).contains(&n) {
                 return None;
             }
-            VIRTUAL_KEY(0x70 + n - 1)
+            Key(0x70 + n - 1)
         }
     })
 }
@@ -725,12 +450,12 @@ pub fn key_named(name: &str) -> Option<VIRTUAL_KEY> {
 /// A key and the modifiers held while it is pressed: `ctrl+t`, `alt+left`, `F2`, `Enter`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shortcut {
-    pub modifiers: Vec<VIRTUAL_KEY>,
-    pub key: VIRTUAL_KEY,
+    pub modifiers: Vec<Key>,
+    pub key: Key,
 }
 
 impl Shortcut {
-    pub fn has(&self, modifier: VIRTUAL_KEY) -> bool {
+    pub fn has(&self, modifier: Key) -> bool {
         self.modifiers.contains(&modifier)
     }
 
@@ -768,7 +493,7 @@ pub fn shortcut(name: &str) -> Option<Shortcut> {
                     if c.is_ascii_alphanumeric()
                         && (modifiers.contains(&VK_CONTROL) || modifiers.contains(&VK_MENU)) =>
                 {
-                    VIRTUAL_KEY(c.to_ascii_uppercase() as u16)
+                    Key(c.to_ascii_uppercase() as u16)
                 }
                 _ => return None,
             }
@@ -779,7 +504,7 @@ pub fn shortcut(name: &str) -> Option<Shortcut> {
 
 /// Presses a shortcut: its modifiers down, the key, then the modifiers up in reverse.
 pub fn press_shortcut(shortcut: &Shortcut) -> Result<()> {
-    let mut inputs: Vec<INPUT> = shortcut.modifiers.iter().map(|m| key(*m, false)).collect();
+    let mut inputs: Vec<Input> = shortcut.modifiers.iter().map(|m| key(*m, false)).collect();
     inputs.push(key(shortcut.key, false));
     inputs.push(key(shortcut.key, true));
     inputs.extend(shortcut.modifiers.iter().rev().map(|m| key(*m, true)));
@@ -791,33 +516,19 @@ fn press_named(name: &str) -> Result<()> {
     press_shortcut(&shortcut(name).with_context(|| format!("no key is called {name}"))?)
 }
 
-pub fn press(vk: VIRTUAL_KEY) -> Result<()> {
+pub fn press(vk: Key) -> Result<()> {
     send(&[key(vk, false), key(vk, true)])
 }
 
-fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
-                dwExtraInfo: OWN_INPUT,
-                ..Default::default()
-            },
-        },
-    }
+fn key(vk: Key, up: bool) -> Input {
+    Input::Key { key: vk.0, up }
 }
 
 /// Types text on the keyboard as a person would, into whatever has the keyboard focus, with the
 /// guards `set_text` has for a field it is given.
 pub fn type_keys(text: &str) -> Result<()> {
     let focus = crate::uia::focus_is_password().or_else(|| {
-        // Between one window and the next Windows names no focus for a moment.
+        // Between one window and the next no focus is named for a moment.
         std::thread::sleep(FOCUS_SETTLE);
         crate::uia::focus_is_password()
     });
@@ -837,13 +548,12 @@ fn may_type_keys(focus: Option<bool>, text: &str) -> Result<()> {
         Some(false) => Ok(()),
         Some(true) => bail!(NO_PASSWORDS),
         None => bail!(Refused(
-            "Windows does not say which control has the keyboard: click the field first".into()
+            "the system does not say which control has the keyboard: click the field first".into()
         )),
     }
 }
 
-/// Whether a text field is named as one for a password: for a VM, whose agent may be of a
-/// version that does not look at the field the keyboard is in.
+/// Whether a text field is named as one for a password, whatever it says of itself.
 pub fn names_a_password(kind: &str, name: &str) -> bool {
     let name = crate::apps::plain(name);
     let words: Vec<&str> = name.split_whitespace().collect();
@@ -862,97 +572,19 @@ fn type_text(text: &str) -> Result<()> {
 }
 
 /// The key events that type a text.
-fn typed(text: &str) -> Vec<INPUT> {
-    let mut inputs = Vec::new();
-    for unit in text.encode_utf16() {
-        for up in [false, true] {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wScan: unit,
-                        dwFlags: if up {
-                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-                        } else {
-                            KEYEVENTF_UNICODE
-                        },
-                        dwExtraInfo: OWN_INPUT,
-                        ..Default::default()
-                    },
-                },
-            });
-        }
-    }
-    inputs
+fn typed(text: &str) -> Vec<Input> {
+    text.encode_utf16()
+        .flat_map(|unit| [false, true].map(|up| Input::Unit { unit, up }))
+        .collect()
 }
 
-fn send(inputs: &[INPUT]) -> Result<()> {
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        bail!("Windows blocked the input (a window of an administrator app is in front?)");
-    }
-    Ok(())
+fn send(inputs: &[Input]) -> Result<()> {
+    input::send(inputs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, GetWindowTextW,
-        HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    };
-    use windows::core::{HSTRING, w};
-
-    /// A text box of Windows' own that no screen shows, holding `text`.
-    fn text_box(style: i32, text: &str) -> HWND {
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                &HSTRING::from(text),
-                WINDOW_STYLE(style as u32),
-                0,
-                0,
-                100,
-                100,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        }
-    }
-
-    #[test]
-    fn text_added_leaves_the_rest_as_it_was() {
-        // Longer than what the model is ever shown of a field.
-        let long = "- a line of notes\r\n".repeat(400);
-        let note = text_box(ES_MULTILINE | ES_AUTOVSCROLL, &long);
-        assert!(append(note, "- buy milk\n- eggs"));
-        let mut now = vec![0u16; long.len() + 100];
-        let n = unsafe { GetWindowTextW(note, &mut now) } as usize;
-        let now = String::from_utf16_lossy(&now[..n]);
-        assert_eq!(
-            now.strip_prefix(&long),
-            Some("- buy milk\r\n- eggs"),
-            "{n} characters"
-        );
-        let locked = text_box(ES_AUTOHSCROLL | ES_READONLY, "fixed");
-        assert!(!append(locked, "more"), "it takes no text");
-        let subject = text_box(ES_AUTOHSCROLL, "Notes");
-        assert!(
-            !append(subject, " for today\nand tomorrow"),
-            "one line only"
-        );
-        assert!(append(subject, " for today"));
-        let full = text_box(ES_MULTILINE, &long);
-        assert!(!append(full, "more"), "without room it says it did nothing");
-        assert!(!append(HWND::default(), "more"), "no window of its own");
-        for window in [note, locked, subject, full] {
-            let _ = unsafe { DestroyWindow(window) };
-        }
-    }
 
     #[test]
     fn keys_are_never_typed_into_a_password_field() {
@@ -986,10 +618,10 @@ mod tests {
 
     #[test]
     fn a_line_break_is_typed_only_where_it_cannot_send() {
-        assert_eq!(line_break(WEB, "edit", true), Some(SOFT_BREAK));
-        assert_eq!(line_break(WEB, "edit", false), None);
-        assert_eq!(line_break("WPF", "document", false), Some(SOFT_BREAK));
-        assert_eq!(line_break("WPF", "edit", false), None);
+        assert_eq!(line_break(true, "edit", true), Some(SOFT_BREAK));
+        assert_eq!(line_break(true, "edit", false), None);
+        assert_eq!(line_break(false, "document", false), Some(SOFT_BREAK));
+        assert_eq!(line_break(false, "edit", false), None);
         assert!(shortcut(SOFT_BREAK).is_some() && shortcut(TEXT_END).is_some());
         assert_eq!(
             lines("a\r\nb\n\nc").collect::<Vec<_>>(),
@@ -999,22 +631,14 @@ mod tests {
 
     #[test]
     fn a_control_that_answers_late_is_not_used_again_in_another_way() {
-        let failed = |code: u32| Err(windows::core::Error::from(HRESULT(code as i32)));
-        assert!(took(Ok(())));
-        assert!(took(failed(UIA_E_TIMEOUT)));
-        assert!(!took(failed(0x8000_4001))); // E_NOTIMPL: the next way is tried
+        assert!(took(Answer::Done));
+        assert!(took(Answer::TimedOut));
+        assert!(!took(Answer::Failed)); // The next way is tried.
     }
 
     #[test]
-    fn everything_sent_carries_wayfinders_mark() {
-        let keys = [key(VK_RETURN, false), key(VK_RETURN, true)];
-        for input in keys.iter().chain(&typed("ñ1")) {
-            assert_eq!(input.r#type, INPUT_KEYBOARD);
-            assert_eq!(unsafe { input.Anonymous.ki }.dwExtraInfo, OWN_INPUT);
-        }
+    fn a_text_is_typed_as_presses_and_releases() {
         assert_eq!(typed("ñ1").len(), 4);
-        let click = mouse_at(10, 10, MOUSEEVENTF_LEFTDOWN);
-        assert_eq!(unsafe { click.Anonymous.mi }.dwExtraInfo, OWN_INPUT);
     }
 
     #[test]
@@ -1022,7 +646,7 @@ mod tests {
         assert_eq!(key_named("Enter"), Some(VK_RETURN));
         assert_eq!(key_named(" page down "), Some(VK_NEXT));
         assert_eq!(key_named("Delete"), Some(VK_DELETE));
-        assert_eq!(key_named("F4"), Some(VIRTUAL_KEY(0x73)));
+        assert_eq!(key_named("F4"), Some(Key(0x73)));
         assert_eq!(key_named("F13"), None);
         assert_eq!(key_named("q"), None);
     }
@@ -1031,12 +655,12 @@ mod tests {
     fn shortcuts_are_read_and_the_windows_key_refused() {
         let t = shortcut("Ctrl+T").unwrap();
         assert_eq!(t.modifiers, [VK_CONTROL]);
-        assert_eq!(t.key, VIRTUAL_KEY(b'T' as u16));
+        assert_eq!(t.key, Key(b'T' as u16));
         let n = shortcut(" ctrl + shift + n ").unwrap();
         assert_eq!(n.modifiers, [VK_CONTROL, VK_SHIFT]);
         assert_eq!(shortcut("alt+left").unwrap().key, VK_LEFT);
         assert_eq!(shortcut("enter").unwrap().modifiers, []);
-        assert_eq!(shortcut("F2").unwrap().key, VIRTUAL_KEY(0x71));
+        assert_eq!(shortcut("F2").unwrap().key, Key(0x71));
         assert!(shortcut("win+r").is_none());
         assert!(shortcut("t").is_none(), "a letter alone is typing");
         assert!(shortcut("shift+t").is_none(), "so is a capital letter");

@@ -1,99 +1,76 @@
-//! The resident app: an icon in the taskbar's hidden icons and a global hotkey.
+//! The resident app: an icon in the tray and a global hotkey.
 //!
 //! Two threads:
-//! - **main**: a hidden window that owns the tray icon, the menu, the hotkey and, only while a
-//!   request runs, a low-level keyboard hook that catches Esc;
+//! - **main**: takes what happens (the tray icon and its menu, the hotkey and, only while a
+//!   request runs, a watch on the keyboard that catches Esc) from one queue of events;
 //! - **worker**: the requests themselves (microphone, model servers, overlay). It also unloads
 //!   the models after `idle_unload_minutes` without use.
 //!
-//! The worker reports its phase through an atomic and a window message; the main thread sets
-//! the cancel flags the worker checks.
+//! The worker reports its phase through an atomic and an event; the main thread sets the cancel
+//! flags the worker checks. The calls to the desktop are in `platform`.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result, bail};
-use log::{error, info, warn};
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
-    LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-};
-use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE,
-};
-use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetWindowThreadProcessId, HC_ACTION, HHOOK, HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer,
-    LLKHF_INJECTED, LLMHF_INJECTED, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-    MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
-};
-use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::agent::{Confirmation, Gate};
 use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
+use crate::platform::input::{self, KeyPress, Mouse, MouseKind};
+use crate::platform::shell::{self, Item, Notice, SessionChange, Tell, Tray};
+use crate::platform::{process, shell::Instance};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Phase};
-use crate::{act, autostart, guest, icon, logged, tts, wake};
+use crate::{act, autostart, icon, logged, tts, wake};
+use anyhow::{Result, bail};
+use log::{error, info, warn};
 
-const WM_TRAY: u32 = WM_APP + 1;
-const WM_PHASE: u32 = WM_APP + 2;
-const WM_ESCAPE: u32 = WM_APP + 3;
-/// From the worker: an answer is waiting for the user's click.
-const WM_WATCH: u32 = WM_APP + 4;
-/// From the mouse hook: a physical click, at (wparam, lparam).
-const WM_CLICKED: u32 = WM_APP + 5;
-const WATCH_TIMER: usize = 1;
-/// From the worker: watch the user's input for "do it" (wparam 1) or stop (0).
-const WM_GATE: u32 = WM_APP + 6;
-/// From the input hooks: the user took over during "do it".
-const WM_PAUSE: u32 = WM_APP + 7;
-/// From the input hooks: the user's answer to a risky step (wparam 1 yes, 2 no).
-const WM_CONFIRM: u32 = WM_APP + 8;
-/// The wake-word listener heard a name (wparam: which).
-const WM_WAKE: u32 = WM_APP + 9;
-/// The wake-word listener stopped (wparam 1), or cannot listen yet and keeps trying (0); the
-/// reason is in `WAKE_ERROR`.
-const WM_WAKE_FAILED: u32 = WM_APP + 10;
-/// Shift tapped alone during a task: listen for more.
-const WM_INTERJECT: u32 = WM_APP + 11;
-/// From the keyboard hook: Shift went down alone during a task (a hold, if it stays down).
-const WM_SHIFT_DOWN: u32 = WM_APP + 12;
-/// From the keyboard hook: a held Shift was let go.
-const WM_SHIFT_UP: u32 = WM_APP + 13;
-/// The settings window saved (see `settings_window`); `wparam` is 1 when the caption's look
-/// changed.
-pub const WM_SETTINGS: u32 = WM_APP + 14;
-const SHIFT_TIMER: usize = 2;
+/// What the main thread is told.
+enum Event {
+    Shell(Notice),
+    /// Watch the user's input for "do it", or stop.
+    Gate(bool),
+    /// The user took over during "do it".
+    Pause,
+    /// The user's answer to a risky step (1 yes, 2 no).
+    Confirm(u8),
+    /// The wake-word listener heard a name (which).
+    Wake,
+    /// The wake-word listener stopped (`true`), or cannot listen yet and keeps trying; the reason
+    /// is in `WAKE_ERROR`.
+    WakeFailed(bool),
+    /// Shift tapped alone during a task: listen for more.
+    Interject,
+    /// Shift went down alone during a task (a hold, if it stays down).
+    ShiftDown,
+    /// A held Shift was let go.
+    ShiftUp,
+    Phase,
+    Escape,
+    /// An answer is waiting for the user's click.
+    Watch,
+    /// A physical click.
+    Clicked(i32, i32),
+}
+
+/// What happens after a while.
+#[derive(Debug, Clone, Copy)]
+enum Timer {
+    Shift,
+    /// How long a click after an answer is waited for.
+    Click,
+    /// While an answer is said after its request ended: looks whether it is done, to give Esc
+    /// back.
+    Voice,
+}
+
 /// Shift down this long, alone: held, not tapped.
-const SHIFT_HOLD_MS: u32 = 450;
-/// While an answer is said after its request ended: looks whether it is done, to give Esc back.
-const VOICE_TIMER: usize = 8;
-const VOICE_CHECK_MS: u32 = 250;
+const SHIFT_HOLD: Duration = Duration::from_millis(450);
+const VOICE_CHECK: Duration = Duration::from_millis(250);
 const DO_HOTKEY_ID: i32 = 2;
 
 /// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
@@ -131,14 +108,11 @@ const ID_CAPTION_STYLE: usize = 40;
 const ID_CAPTION_SIZE: usize = 50;
 const ID_MODEL: usize = 100;
 
-/// The hidden window, as a raw handle the worker and the hook can post to.
-static MAIN: AtomicIsize = AtomicIsize::new(0);
+/// The main thread's queue, for the worker and the hooks.
+static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
 /// Whether a model is in memory, for the menu's "free the memory" item.
 static LOADED: AtomicBool = AtomicBool::new(false);
-static HOOK: AtomicIsize = AtomicIsize::new(0);
-static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
-static GATE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
 /// The name or a hotkey while a request was being thought about: once it is cut short, a new one
@@ -160,7 +134,6 @@ static ORIGIN_Y: AtomicI32 = AtomicI32::new(0);
 static CONFIRM_HAS_RECT: AtomicBool = AtomicBool::new(false);
 static CONFIRM_RECT: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
 static CONFIRM_KEY: AtomicU32 = AtomicU32::new(0);
-static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Job {
     Ask(ForegroundWindow, Mode),
@@ -171,27 +144,30 @@ enum Job {
     Quit,
 }
 
-/// What the main thread keeps. Borrowed briefly: the tray menu runs a nested message loop that
-/// calls the window procedure again.
+/// What the main thread keeps. Borrowed briefly.
 struct App {
-    hwnd: HWND,
+    tray: std::rc::Rc<Tray>,
     jobs: Sender<Job>,
     flags: Arc<Flags>,
     overlay: Option<Remote>,
     config_path: PathBuf,
-    icons: [HICON; 4],
+    icons: [Vec<u8>; 4],
     tip: String,
     wake: Arc<wake::Shared>,
     listener: Option<wake::Listener>,
 }
 
-static WAKE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static WAKE_ERROR: Mutex<String> = Mutex::new(String::new());
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    /// Windows calls the keyboard hook on the thread that set it, this one.
+    /// The keyboard watch calls on the thread that set it, this one.
     static ESC: Cell<Esc> = const { Cell::new(Esc::NEW) };
     static LOCK: Cell<Lock> = const { Cell::new(Lock { locked: false, listened: false }) };
+    static TIMERS: Cell<[Option<Instant>; 3]> = const { Cell::new([None; 3]) };
+    static KEYS: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
+    static CLICKS: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
+    static GATE_MOUSE: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
 }
 
 /// Whether the PC is locked. Nobody is in front of it then: a voice in the room must not have
@@ -214,18 +190,17 @@ enum OnLock {
 }
 
 impl Lock {
-    /// `event` is what `WM_WTSSESSION_CHANGE` says; `listening`, whether the name is listened for
-    /// now.
-    fn change(&mut self, event: u32, listening: bool) -> OnLock {
+    /// `event` is what the session says; `listening`, whether the name is listened for now.
+    fn change(&mut self, event: SessionChange, listening: bool) -> OnLock {
         match event {
-            WTS_SESSION_LOCK if !self.locked => {
+            SessionChange::Locked if !self.locked => {
                 *self = Lock {
                     locked: true,
                     listened: listening,
                 };
                 OnLock::Stop
             }
-            WTS_SESSION_UNLOCK if self.locked => {
+            SessionChange::Unlocked if self.locked => {
                 self.locked = false;
                 if self.listened {
                     OnLock::Listen
@@ -248,7 +223,7 @@ struct Esc {
     down: bool,
     /// The request that runs was already cancelled with it.
     spent: bool,
-    /// When it was last pressed or repeated, in Windows' milliseconds.
+    /// When it was last pressed or repeated, in the keyboard's milliseconds.
     at: u32,
 }
 
@@ -261,7 +236,7 @@ enum EscKey {
     Pass,
 }
 
-/// A key held down repeats at least this often: the longest delay Windows offers is a second.
+/// A key held down repeats at least this often: the longest delay offered is a second.
 const ESC_REPEAT_MS: u32 = 1100;
 
 impl Esc {
@@ -308,43 +283,28 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|app| app.borrow_mut().as_mut().map(f))
 }
 
-fn main_hwnd() -> HWND {
-    HWND(MAIN.load(Ordering::Relaxed) as *mut _)
-}
-
 fn phase() -> Phase {
     Phase::from_u8(PHASE.load(Ordering::Relaxed))
 }
 
 pub fn run(config_path: PathBuf) -> Result<()> {
     // One Wayfinder per user session.
-    let instance = unsafe { CreateMutexW(None, true, w!("Local\\Wayfinder.Resident"))? };
-    let first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
-    if !first {
-        // Started again while it runs, as when its shortcut on the desktop or the taskbar is
-        // clicked: open the settings window, as clicking an app that is already open does. The
-        // mutex is let go first: held by the settings window, it would make the next start
-        // after Wayfinder quits think it still runs.
-        unsafe {
-            let _ = CloseHandle(instance);
-        }
+    let Some(_instance): Option<Instance> = shell::claim_instance()? else {
+        // Started again while it runs, as when its shortcut is clicked: open the settings
+        // window, as clicking an app that is already open does.
         info!("Wayfinder already runs: the settings window opens");
         return crate::settings_window::run(config_path, None);
-    }
+    };
 
     let loaded = Config::load(&config_path);
     let config = loaded.as_ref().cloned().unwrap_or_default();
     let ui = strings::interface(&config.ui_language);
 
-    let hwnd = create_window()?;
-    MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
-    if let Err(e) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
-        warn!("the name will also be heard while the PC is locked: {e}");
-    }
-    TASKBAR_CREATED.store(
-        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-        Ordering::Relaxed,
-    );
+    let (events, incoming) = channel();
+    let _ = EVENTS.set(events.clone());
+    let tray = std::rc::Rc::new(Tray::create(Box::new(move |notice| {
+        let _ = events.send(Event::Shell(notice));
+    }))?);
 
     let (jobs, rx) = channel();
     let flags = Arc::new(Flags::default());
@@ -362,15 +322,15 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     let overlay = remote_rx.recv().unwrap_or(None);
 
     let icons = [
-        icon::make(icon::IDLE)?,
-        icon::make(icon::LISTENING)?,
-        icon::make(icon::THINKING)?,
-        icon::make(icon::DOING)?,
+        icon::draw(icon::IDLE, icon::SIZE),
+        icon::draw(icon::LISTENING, icon::SIZE),
+        icon::draw(icon::THINKING, icon::SIZE),
+        icon::draw(icon::DOING, icon::SIZE),
     ];
     let tip = tooltip(&config);
     APP.with(|app| {
         *app.borrow_mut() = Some(App {
-            hwnd,
+            tray: tray.clone(),
             jobs,
             flags,
             overlay,
@@ -381,7 +341,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
             listener: None,
         })
     });
-    add_tray_icon();
+    show_icon();
     // The first run, or a path gone: the settings window opens on what this PC needs.
     if loaded.is_ok() && crate::setup::is_needed(&config) {
         info!("something Wayfinder needs is missing: the setup opens");
@@ -391,47 +351,22 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         start_wake(&config);
     }
 
-    match config::parse_hotkey(&config.hotkey) {
-        Ok((modifiers, key)) => {
-            let registered = unsafe {
-                RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT,
-                    key,
-                )
-            };
-            if registered.is_err() {
-                balloon(
-                    &config.name,
-                    &format!("{} {}", ui.hotkey_taken, config.hotkey),
-                );
-            } else {
-                info!("ready: {} starts a request", config.hotkey);
-            }
+    let hotkeys = [
+        (HOTKEY_ID, &config.hotkey, "starts a request"),
+        (DO_HOTKEY_ID, &config.do_hotkey, "does a task"),
+    ];
+    for (id, hotkey, what) in hotkeys {
+        if id == DO_HOTKEY_ID && hotkey.trim().is_empty() {
+            continue;
         }
-        Err(e) => balloon(&config.name, &format!("{}: {e:#}", ui.config_problem)),
-    }
-    if !config.do_hotkey.trim().is_empty() {
-        match config::parse_hotkey(&config.do_hotkey) {
-            Ok((modifiers, key)) => {
-                let registered = unsafe {
-                    RegisterHotKey(
-                        Some(hwnd),
-                        DO_HOTKEY_ID,
-                        HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT,
-                        key,
-                    )
-                };
-                if registered.is_err() {
-                    balloon(
-                        &config.name,
-                        &format!("{} {}", ui.hotkey_taken, config.do_hotkey),
-                    );
-                } else {
-                    info!("ready: {} does a task", config.do_hotkey);
+        match config::parse_hotkey(hotkey) {
+            Ok((modifiers, key)) => match tray.hotkey(id, modifiers, key) {
+                Ok(()) => info!("ready: {hotkey} {what}"),
+                Err(e) => {
+                    warn!("{e:#}");
+                    balloon(&config.name, &format!("{} {hotkey}", ui.hotkey_taken));
                 }
-            }
+            },
             Err(e) => balloon(&config.name, &format!("{}: {e:#}", ui.config_problem)),
         }
     }
@@ -439,13 +374,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         balloon(&config.name, &format!("{}: {e:#}", ui.config_problem));
     }
 
-    let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    main_loop(&incoming);
     set_hook(false);
     set_gate_hook(false);
     if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
@@ -458,104 +387,62 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         let _ = done_tx.send(());
     });
     if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-        warn!("the worker did not stop in time; the job object closes the servers");
+        warn!("the worker did not stop in time; the servers end with Wayfinder");
     }
     info!("bye");
     Ok(())
 }
 
-/// Asks the Wayfinder already running in this session to close, as its menu's Quit does.
-pub fn quit_running() {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("WayfinderTray"), None) {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-/// Closes the Wayfinder running in this session, if there is one, and waits until its process has
-/// ended. Its window goes first, but it holds the one-per-session mutex while it stops its
-/// servers: a Wayfinder started before the end of that would take it for one still running, open
-/// the settings window and exit.
-pub fn quit_and_wait(limit: Duration) -> Result<()> {
-    let Ok(hwnd) = (unsafe { FindWindowW(w!("WayfinderTray"), None) }) else {
-        return Ok(());
-    };
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    // Opened before it is asked to close: afterwards its number could be another program's.
-    let running = Running::open(pid)?;
-    quit_running();
-    if !running.ended_within(limit) {
-        bail!("Wayfinder did not close within {} s", limit.as_secs());
-    }
-    Ok(())
-}
-
-/// Another process, to wait for its end.
-struct Running(HANDLE);
-
-impl Running {
-    fn open(pid: u32) -> Result<Self> {
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-            .context("the running Wayfinder cannot be waited for")?;
-        Ok(Self(handle))
-    }
-
-    fn ended_within(&self, limit: Duration) -> bool {
-        let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
-        unsafe { WaitForSingleObject(self.0, limit) == WAIT_OBJECT_0 }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-fn create_window() -> Result<HWND> {
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = w!("WayfinderTray");
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            lpszClassName: class,
-            ..Default::default()
+/// Handles events and timers until Wayfinder is told to close.
+fn main_loop(incoming: &Receiver<Event>) {
+    loop {
+        let due = TIMERS.get().into_iter().flatten().min();
+        let got = match due {
+            Some(due) => incoming.recv_timeout(due.saturating_duration_since(Instant::now())),
+            None => incoming.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            bail!("could not register the tray window class");
+        match got {
+            Ok(Event::Shell(Notice::Told(Tell::Quit))) => break quit(),
+            Ok(event) => {
+                if !handle(event) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
-        Ok(CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            class,
-            w!("Wayfinder"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?)
+        for timer in [Timer::Shift, Timer::Click, Timer::Voice] {
+            if TIMERS.get()[timer as usize].is_some_and(|at| Instant::now() >= at) {
+                set_timer(timer, None);
+                on_timer(timer);
+            }
+        }
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_HOTKEY => on_hotkey(if wparam.0 as i32 == DO_HOTKEY_ID {
+fn set_timer(timer: Timer, after: Option<Duration>) {
+    let mut timers = TIMERS.get();
+    timers[timer as usize] = after.map(|a| Instant::now() + a);
+    TIMERS.set(timers);
+}
+
+/// One event; `false` when Wayfinder is closing.
+fn handle(event: Event) -> bool {
+    match event {
+        Event::Shell(Notice::Hotkey(id)) => on_hotkey(if id == DO_HOTKEY_ID {
             Mode::Do
         } else {
             Mode::Teach
         }),
-        WM_GATE => set_gate_hook(wparam.0 == 1),
-        WM_PAUSE => {
+        Event::Shell(Notice::TrayClicked) => return !show_menu(),
+        Event::Shell(Notice::Session(change)) => on_session_change(change),
+        Event::Shell(Notice::Told(Tell::Settings(caption))) => on_settings_saved(caption),
+        Event::Shell(Notice::Told(Tell::Quit)) => {
+            quit();
+            return false;
+        }
+        Event::Gate(on) => set_gate_hook(on),
+        Event::Pause => {
             if phase() == Phase::Doing {
                 info!("the user took over: paused");
                 with_app(|app| {
@@ -563,10 +450,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
             }
         }
-        WM_CONFIRM => {
-            with_app(|app| app.flags.confirm.store(wparam.0 as u8, Ordering::Relaxed));
+        Event::Confirm(answer) => {
+            with_app(|app| app.flags.confirm.store(answer, Ordering::Relaxed));
         }
-        WM_INTERJECT => {
+        Event::Interject => {
             if phase() == Phase::Doing {
                 info!("Shift: listening");
                 talk_during_task();
@@ -574,34 +461,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 info!("Shift: no task is running to talk to");
             }
         }
-        WM_SHIFT_DOWN => unsafe {
-            let _ = SetTimer(Some(hwnd), SHIFT_TIMER, SHIFT_HOLD_MS, None);
-        },
-        WM_TIMER if wparam.0 == SHIFT_TIMER => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), SHIFT_TIMER);
-            }
-            if SHIFT_DOWN.load(Ordering::Relaxed)
-                && SHIFT_ALONE.load(Ordering::Relaxed)
-                && phase() == Phase::Doing
-            {
-                SHIFT_HELD.store(true, Ordering::Relaxed);
-                info!("Shift held: listening until it is let go");
-                with_app(|app| app.flags.holding.store(true, Ordering::Relaxed));
-                talk_during_task();
-            }
-        }
-        WM_SETTINGS => on_settings_saved(wparam.0 != 0),
-        WM_SHIFT_UP => {
+        Event::ShiftDown => set_timer(Timer::Shift, Some(SHIFT_HOLD)),
+        Event::ShiftUp => {
             info!("Shift let go");
             with_app(|app| {
                 app.flags.holding.store(false, Ordering::Relaxed);
                 app.flags.stop_listening.store(true, Ordering::Relaxed);
             });
         }
-        WM_WAKE => on_wake(),
-        WM_WAKE_FAILED => {
-            let ended = wparam.0 == 1;
+        Event::Wake => on_wake(),
+        Event::WakeFailed(ended) => {
             if ended {
                 with_app(|app| app.listener.take());
             }
@@ -617,37 +486,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 balloon(&config.name, &format!("{what}: {reason}"));
             }
         }
-        WM_TRAY => {
-            let event = (lparam.0 as u32) & 0xFFFF;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                show_menu(hwnd);
-            }
-        }
-        WM_PHASE => on_phase(),
-        WM_ESCAPE => on_escape(),
-        WM_WTSSESSION_CHANGE => on_session_change(wparam.0 as u32),
-        WM_WATCH => watch_clicks(true),
-        WM_CLICKED => {
+        Event::Phase => on_phase(),
+        Event::Escape => on_escape(),
+        Event::Watch => watch_clicks(true),
+        Event::Clicked(x, y) => {
             watch_clicks(false);
-            let (x, y) = (wparam.0 as i32, lparam.0 as i32);
             with_app(|app| app.jobs.send(Job::Click(x, y)));
         }
-        WM_TIMER if wparam.0 == WATCH_TIMER => watch_clicks(false),
-        WM_TIMER if wparam.0 == VOICE_TIMER => watch_escape(),
-        // `taskkill` without /F, or another program asking Wayfinder to close.
-        WM_CLOSE => quit(),
-        WM_DESTROY => unsafe {
-            let _ = WTSUnRegisterSessionNotification(hwnd);
-            PostQuitMessage(0)
-        },
-        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => add_tray_icon(),
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-    LRESULT(0)
+    true
+}
+
+fn on_timer(timer: Timer) {
+    match timer {
+        Timer::Shift => {
+            if SHIFT_DOWN.load(Ordering::Relaxed)
+                && SHIFT_ALONE.load(Ordering::Relaxed)
+                && phase() == Phase::Doing
+            {
+                SHIFT_HELD.store(true, Ordering::Relaxed);
+                info!("Shift held: listening until it is let go");
+                with_app(|app| app.flags.holding.store(true, Ordering::Relaxed));
+                talk_during_task();
+            }
+        }
+        Timer::Click => watch_clicks(false),
+        Timer::Voice => watch_escape(),
+    }
+}
+
+/// Asks the Wayfinder already running in this session to close, as its menu's Quit does.
+pub fn quit_running() -> Result<()> {
+    shell::tell_running(Tell::Quit)
+}
+
+/// Closes the Wayfinder running in this session, if there is one, and waits until its process has
+/// ended: it holds the one-per-session claim while it stops its servers, and a Wayfinder started
+/// before the end of that would take it for one still running.
+pub fn quit_and_wait(limit: Duration) -> Result<()> {
+    let Some(pid) = shell::running_instance()? else {
+        return Ok(());
+    };
+    // Opened before it is asked to close: afterwards its number could be another program's.
+    let running = process::Handle::open(pid)?;
+    quit_running()?;
+    if !running.ended_within(limit) {
+        bail!("Wayfinder did not close within {} s", limit.as_secs());
+    }
+    Ok(())
 }
 
 /// The PC was locked or unlocked (see `Lock`).
-fn on_session_change(event: u32) {
+fn on_session_change(event: SessionChange) {
     let listening = with_app(|app| app.listener.is_some()).unwrap_or(false);
     let mut lock = LOCK.get();
     let what = lock.change(event, listening);
@@ -685,9 +575,6 @@ fn start_request(mode: Mode) -> bool {
             return false;
         }
     };
-    if window.hwnd == MAIN.load(Ordering::Relaxed) {
-        return false; // our own hidden window, right after the menu
-    }
     // A click from here on is not about the previous answer.
     watch_clicks(false);
     PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
@@ -791,15 +678,10 @@ fn start_wake(config: &Config) {
     let started = wake::Listener::start(
         config,
         shared,
-        |word| unsafe {
-            let _ = PostMessageW(Some(main_hwnd()), WM_WAKE, WPARAM(word), LPARAM(0));
-        },
+        |_| post(Event::Wake),
         |reason, ended| {
             *WAKE_ERROR.lock().unwrap() = reason;
-            let ended = WPARAM(usize::from(ended));
-            unsafe {
-                let _ = PostMessageW(Some(main_hwnd()), WM_WAKE_FAILED, ended, LPARAM(0));
-            }
+            post(Event::WakeFailed(ended));
         },
     );
     match started {
@@ -852,9 +734,7 @@ impl Gate for AppGate {
         } else {
             GATE.store(GATE_OFF, Ordering::Relaxed);
         }
-        unsafe {
-            let _ = PostMessageW(Some(main_hwnd()), WM_GATE, WPARAM(on as usize), LPARAM(0));
-        }
+        post(Event::Gate(on));
     }
 
     fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation {
@@ -896,91 +776,88 @@ pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
 
 /// Where the pointer is now: moving it farther than `TAKE_OVER_PIXELS` from here pauses the run.
 fn remember_origin() {
-    let mut point = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut point);
-    }
-    ORIGIN_X.store(point.x, Ordering::Relaxed);
-    ORIGIN_Y.store(point.y, Ordering::Relaxed);
+    let (x, y) = input::pointer().unwrap_or_default();
+    ORIGIN_X.store(x, Ordering::Relaxed);
+    ORIGIN_Y.store(y, Ordering::Relaxed);
     PAUSE_SENT.store(false, Ordering::Relaxed);
 }
 
-fn set_gate_hook(on: bool) {
-    let current = GATE_HOOK.load(Ordering::Relaxed);
-    unsafe {
-        if on && current == 0 {
-            let module = GetModuleHandleW(None).ok();
-            match SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(gate_mouse_hook),
-                module.map(Into::into),
-                0,
-            ) {
-                Ok(hook) => GATE_HOOK.store(hook.0 as isize, Ordering::Relaxed),
-                Err(e) => warn!("the mouse will not pause tasks: {e}"),
+/// Puts a watch in place, or takes it away. False when there is none after.
+fn set_watch(
+    slot: &'static std::thread::LocalKey<RefCell<Option<input::Hook>>>,
+    on: bool,
+    watch: impl FnOnce() -> Result<input::Hook>,
+    failed: &str,
+) -> bool {
+    slot.with_borrow_mut(|hook| {
+        if on && hook.is_none() {
+            match watch() {
+                Ok(new) => *hook = Some(new),
+                Err(e) => warn!("{failed}: {e:#}"),
             }
-        } else if !on && current != 0 {
-            let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
-            GATE_HOOK.store(0, Ordering::Relaxed);
+        } else if !on {
+            *hook = None;
         }
-    }
+        hook.is_some()
+    })
 }
 
-fn post(message: u32, wparam: usize) {
-    unsafe {
-        let _ = PostMessageW(Some(main_hwnd()), message, WPARAM(wparam), LPARAM(0));
+fn set_gate_hook(on: bool) {
+    set_watch(
+        &GATE_MOUSE,
+        on,
+        || input::watch_mouse(gate_mouse),
+        "the mouse will not pause tasks",
+    );
+}
+
+fn post(event: Event) {
+    if let Some(events) = EVENTS.get() {
+        let _ = events.send(event);
     }
 }
 
 /// The user taking over: a physical click, wheel, or a real movement of the mouse pauses a task.
 /// On a risky step, the user's own left click on the control confirms it (and goes through to
 /// the app); any other click is a no. Input sent by programs is never seen as the user's.
-unsafe extern "system" fn gate_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        let message = wparam.0 as u32;
-        let button = matches!(
-            message,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        );
-        if info.flags & LLMHF_INJECTED != 0 {
-            // Wayfinder's own fallback click moved the pointer: measure the user's moves from there.
-            if message == WM_MOUSEMOVE {
-                ORIGIN_X.store(info.pt.x, Ordering::Relaxed);
-                ORIGIN_Y.store(info.pt.y, Ordering::Relaxed);
-            }
-        } else {
-            // Shift held through a click or the wheel was not a tap.
-            if button || matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-                SHIFT_ALONE.store(false, Ordering::Relaxed);
-            }
-            match GATE.load(Ordering::Relaxed) {
-                GATE_RUN => {
-                    let moved = message == WM_MOUSEMOVE && {
-                        let dx = i64::from(info.pt.x - ORIGIN_X.load(Ordering::Relaxed));
-                        let dy = i64::from(info.pt.y - ORIGIN_Y.load(Ordering::Relaxed));
-                        dx * dx + dy * dy > TAKE_OVER_PIXELS * TAKE_OVER_PIXELS
-                    };
-                    let wheel = matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
-                    if (button || wheel || moved) && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
-                        post(WM_PAUSE, 0);
-                    }
-                }
-                GATE_CONFIRM if button => {
-                    let r = &CONFIRM_RECT;
-                    let inside = CONFIRM_HAS_RECT.load(Ordering::Relaxed)
-                        && info.pt.x >= r[0].load(Ordering::Relaxed)
-                        && info.pt.y >= r[1].load(Ordering::Relaxed)
-                        && info.pt.x <= r[2].load(Ordering::Relaxed)
-                        && info.pt.y <= r[3].load(Ordering::Relaxed);
-                    let yes = message == WM_LBUTTONDOWN && inside;
-                    post(WM_CONFIRM, if yes { 1 } else { 2 });
-                }
-                _ => {}
+fn gate_mouse(mouse: Mouse) {
+    let button = matches!(mouse.kind, MouseKind::LeftDown | MouseKind::OtherDown);
+    if mouse.injected {
+        // Wayfinder's own fallback click moved the pointer: measure the user's moves from there.
+        if mouse.kind == MouseKind::Move {
+            ORIGIN_X.store(mouse.x, Ordering::Relaxed);
+            ORIGIN_Y.store(mouse.y, Ordering::Relaxed);
+        }
+        return;
+    }
+    // Shift held through a click or the wheel was not a tap.
+    let wheel = mouse.kind == MouseKind::Wheel;
+    if button || wheel {
+        SHIFT_ALONE.store(false, Ordering::Relaxed);
+    }
+    match GATE.load(Ordering::Relaxed) {
+        GATE_RUN => {
+            let moved = mouse.kind == MouseKind::Move && {
+                let dx = i64::from(mouse.x - ORIGIN_X.load(Ordering::Relaxed));
+                let dy = i64::from(mouse.y - ORIGIN_Y.load(Ordering::Relaxed));
+                dx * dx + dy * dy > TAKE_OVER_PIXELS * TAKE_OVER_PIXELS
+            };
+            if (button || wheel || moved) && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
+                post(Event::Pause);
             }
         }
+        GATE_CONFIRM if button => {
+            let r = &CONFIRM_RECT;
+            let inside = CONFIRM_HAS_RECT.load(Ordering::Relaxed)
+                && mouse.x >= r[0].load(Ordering::Relaxed)
+                && mouse.y >= r[1].load(Ordering::Relaxed)
+                && mouse.x <= r[2].load(Ordering::Relaxed)
+                && mouse.y <= r[3].load(Ordering::Relaxed);
+            let yes = mouse.kind == MouseKind::LeftDown && inside;
+            post(Event::Confirm(if yes { 1 } else { 2 }));
+        }
+        _ => {}
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Who sent a key.
@@ -1009,16 +886,15 @@ fn key_from(injected: bool, mark: usize) -> KeyFrom {
 fn key_confirms(vk: u32, wanted: u32, from: KeyFrom) -> Option<bool> {
     let right = wanted != 0 && vk == wanted;
     match from {
-        KeyFrom::Program if right => None,
+        KeyFrom::Program | KeyFrom::Wayfinder if right => None,
         _ => Some(right),
     }
 }
 
 /// Shift pressed and let go alone, quickly, while a task runs: the user has something to say.
 /// Shift with another key (a capital letter, Shift+click) is not a tap.
-fn shift_tap(vk: u32, message: u32, time: u32) {
+fn shift_tap(vk: u32, down: bool, time: u32) {
     let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
-    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     if !is_shift {
         if down {
             SHIFT_ALONE.store(false, Ordering::Relaxed);
@@ -1034,7 +910,7 @@ fn shift_tap(vk: u32, message: u32, time: u32) {
             SHIFT_ALONE.store(true, Ordering::Relaxed);
             SHIFT_SINCE.store(time, Ordering::Relaxed);
             if in_task {
-                post(WM_SHIFT_DOWN, 0);
+                post(Event::ShiftDown);
             }
         }
         return;
@@ -1043,12 +919,12 @@ fn shift_tap(vk: u32, message: u32, time: u32) {
     // Let go after holding it to talk: what was said is complete.
     if SHIFT_HELD.swap(false, Ordering::Relaxed) {
         SHIFT_ALONE.store(false, Ordering::Relaxed);
-        post(WM_SHIFT_UP, 0);
+        post(Event::ShiftUp);
         return;
     }
     let quick = time.wrapping_sub(SHIFT_SINCE.load(Ordering::Relaxed)) <= SHIFT_TAP_MS;
     if SHIFT_ALONE.swap(false, Ordering::Relaxed) && quick && in_task {
-        post(WM_INTERJECT, 0);
+        post(Event::Interject);
     }
 }
 
@@ -1059,18 +935,18 @@ fn gate_key(vk: u32, from: KeyFrom) {
     if MODIFIERS.contains(&(vk as u16)) || vk == 0x5B || vk == 0x5C {
         return;
     }
-    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    let down = |vk: u16| input::is_down(vk);
     match GATE.load(Ordering::Relaxed) {
         GATE_RUN => {
             let shortcut = down(0x11) || down(0x12) || down(0x5B) || down(0x5C);
             if !shortcut && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
-                post(WM_PAUSE, 0);
+                post(Event::Pause);
             }
         }
         GATE_CONFIRM => {
             let wanted = CONFIRM_KEY.load(Ordering::Relaxed);
             if let Some(yes) = key_confirms(vk, wanted, from) {
-                post(WM_CONFIRM, if yes { 1 } else { 2 });
+                post(Event::Confirm(if yes { 1 } else { 2 }));
             }
         }
         _ => {}
@@ -1082,17 +958,25 @@ fn gate_key(vk: u32, from: KeyFrom) {
 /// repeats. The rest of the time no key goes through Wayfinder.
 fn watch_escape() {
     let phase = phase();
-    let held = ESC.get().is_held(unsafe { GetTickCount() });
+    let held = ESC.get().is_held(ticks());
     let watch = phase != Phase::Idle || tts::speaking() || held;
     set_hook(watch);
-    let hwnd = Some(main_hwnd());
-    unsafe {
-        if phase == Phase::Idle && watch {
-            SetTimer(hwnd, VOICE_TIMER, VOICE_CHECK_MS, None);
-        } else {
-            let _ = KillTimer(hwnd, VOICE_TIMER);
-        }
-    }
+    set_timer(
+        Timer::Voice,
+        (phase == Phase::Idle && watch).then_some(VOICE_CHECK),
+    );
+}
+
+/// Milliseconds on the keyboard's clock: the system's time since it started.
+fn ticks() -> u32 {
+    // SAFETY: `clock_gettime` fills the struct it is given.
+    let t = unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t);
+        t
+    };
+    // It goes around, as the keyboard's does.
+    (t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000) as u32
 }
 
 /// The icon follows the phase, and so does who gets Esc.
@@ -1115,10 +999,7 @@ fn on_phase() {
             return;
         }
     }
-    with_app(|app| {
-        let icon = app.icons[phase as usize];
-        modify_icon(app.hwnd, icon, &app.tip);
-    });
+    show_icon();
 }
 
 fn on_escape() {
@@ -1143,113 +1024,71 @@ fn drop_request() {
 }
 
 fn set_hook(on: bool) {
-    let current = HOOK.load(Ordering::Relaxed);
-    unsafe {
-        if on && current == 0 {
-            // What was seen before the hook was last taken off is no longer so.
-            SHIFT_DOWN.store(GetAsyncKeyState(0x10) < 0, Ordering::Relaxed);
-            SHIFT_ALONE.store(false, Ordering::Relaxed);
-            SHIFT_HELD.store(false, Ordering::Relaxed);
-            let module = GetModuleHandleW(None).ok();
-            match SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(keyboard_hook),
-                module.map(Into::into),
-                0,
-            ) {
-                Ok(hook) => HOOK.store(hook.0 as isize, Ordering::Relaxed),
-                Err(e) => warn!("Esc will not cancel: {e}"),
-            }
-        } else if !on && current != 0 {
-            let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
-            HOOK.store(0, Ordering::Relaxed);
-        }
+    let watching = KEYS.with_borrow(|k| k.is_some());
+    if on && !watching {
+        // What was seen before the watch was last taken off is no longer so.
+        SHIFT_DOWN.store(input::is_down(act::VK_SHIFT.0), Ordering::Relaxed);
+        SHIFT_ALONE.store(false, Ordering::Relaxed);
+        SHIFT_HELD.store(false, Ordering::Relaxed);
     }
+    set_watch(
+        &KEYS,
+        on,
+        || input::watch_keyboard(on_key),
+        "Esc will not cancel",
+    );
 }
 
 /// While an answer waits for feedback, the next physical left click is reported to the worker;
-/// the hook is removed after that click or after `CLICK_WINDOW`.
+/// the watch is removed after that click or after `CLICK_WINDOW`.
 fn watch_clicks(on: bool) {
-    let hwnd = main_hwnd();
-    let current = MOUSE_HOOK.load(Ordering::Relaxed);
-    unsafe {
-        if on && current == 0 {
-            let module = GetModuleHandleW(None).ok();
-            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module.map(Into::into), 0) {
-                Ok(hook) => {
-                    MOUSE_HOOK.store(hook.0 as isize, Ordering::Relaxed);
-                    SetTimer(
-                        Some(hwnd),
-                        WATCH_TIMER,
-                        CLICK_WINDOW.as_millis() as u32,
-                        None,
-                    );
-                }
-                Err(e) => warn!("clicks will not teach: {e}"),
-            }
-        } else if !on && current != 0 {
-            let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
-            MOUSE_HOOK.store(0, Ordering::Relaxed);
-            let _ = KillTimer(Some(hwnd), WATCH_TIMER);
-        }
-    }
+    let watching = set_watch(
+        &CLICKS,
+        on,
+        || input::watch_mouse(on_click),
+        "clicks will not teach",
+    );
+    set_timer(Timer::Click, watching.then_some(CLICK_WINDOW));
 }
 
 /// Reports a physical left click. Clicks sent by programs (Wayfinder's own included) are not
 /// feedback and pass unseen.
-unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && wparam.0 as u32 == WM_LBUTTONDOWN {
-        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if info.flags & LLMHF_INJECTED == 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(main_hwnd()),
-                    WM_CLICKED,
-                    WPARAM(info.pt.x as isize as usize),
-                    LPARAM(info.pt.y as isize),
-                );
-            }
-        }
+fn on_click(mouse: Mouse) {
+    if mouse.kind == MouseKind::LeftDown && !mouse.injected {
+        post(Event::Clicked(mouse.x, mouse.y));
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Takes the Esc that is Wayfinder's (see `Esc`) and tells the main window. Wayfinder's own keys pass
-/// through unseen; those of other programs count as the user's (see `KeyFrom`).
-unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let from = key_from((info.flags & LLKHF_INJECTED).0 != 0, info.dwExtraInfo);
-        let users = from != KeyFrom::Wayfinder;
-        let message = wparam.0 as u32;
-        if users
-            && info.vkCode != VK_ESCAPE.0 as u32
-            && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
-        {
-            gate_key(info.vkCode, from);
-        }
-        if users {
-            shift_tap(info.vkCode, message, info.time);
-        }
-        if info.vkCode == VK_ESCAPE.0 as u32 && users {
-            let pressed = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            let mut esc = ESC.get();
-            let what = esc.key(pressed, info.time, phase(), tts::speaking());
-            ESC.set(esc);
-            if what == EscKey::Cancel {
-                post(WM_ESCAPE, 0);
-            }
-            if what != EscKey::Pass {
-                return LRESULT(1);
-            }
-        }
+/// Takes the Esc that is Wayfinder's (see `Esc`) and tells the main thread. Wayfinder's own keys
+/// pass through unseen; those of other programs count as the user's (see `KeyFrom`).
+fn on_key(press: KeyPress) -> bool {
+    let from = key_from(press.injected, press.mark);
+    let users = from != KeyFrom::Wayfinder;
+    let vk = u32::from(press.key);
+    let escape = press.key == act::VK_ESCAPE.0;
+    if users && !escape && press.down {
+        gate_key(vk, from);
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    if users {
+        shift_tap(vk, press.down, press.time);
+    }
+    if escape && users {
+        let mut esc = ESC.get();
+        let what = esc.key(press.down, press.time, phase(), tts::speaking());
+        ESC.set(esc);
+        if what == EscKey::Cancel {
+            post(Event::Escape);
+        }
+        return what != EscKey::Pass;
+    }
+    false
 }
 
-fn show_menu(hwnd: HWND) {
-    let Some(config_path) = with_app(|app| app.config_path.clone()) else {
-        return;
+/// Shows the tray's menu and does what is chosen; `true` when that was Quit.
+fn show_menu() -> bool {
+    let Some((config_path, tray)) = with_app(|app| (app.config_path.clone(), app.tray.clone()))
+    else {
+        return false;
     };
     let config = Config::load(&config_path).unwrap_or_default();
     let ui = strings::interface(&config.ui_language);
@@ -1258,230 +1097,140 @@ fn show_menu(hwnd: HWND) {
     let autostart_on = autostart::is_enabled();
     let listening = with_app(|app| app.listener.is_some()).unwrap_or(false);
 
-    let chosen = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let Ok(models) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            return;
-        };
-        let Ok(languages) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            let _ = DestroyMenu(models);
-            return;
-        };
-        let Ok(paces) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            let _ = DestroyMenu(models);
-            let _ = DestroyMenu(languages);
-            return;
-        };
-        let Ok(captions) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            let _ = DestroyMenu(models);
-            let _ = DestroyMenu(languages);
-            let _ = DestroyMenu(paces);
-            return;
-        };
-        let Ok(voices) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            let _ = DestroyMenu(models);
-            let _ = DestroyMenu(languages);
-            let _ = DestroyMenu(paces);
-            let _ = DestroyMenu(captions);
-            return;
-        };
-        let item = |m: HMENU, flags, id: usize, text: &str| {
-            let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
-        };
-        item(
-            menu,
-            MF_STRING | MF_GRAYED,
-            0,
-            &format!("{} — {}", config.name, config.hotkey),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        for (i, choice) in choices.iter().enumerate() {
-            let check = if i == current {
-                MF_CHECKED
-            } else {
-                Default::default()
-            };
-            item(models, MF_STRING | check, ID_MODEL + i, &choice.name);
-        }
-        item(menu, MF_POPUP, models.0 as usize, ui.model);
-        let state = State::load();
-        let language = state.language(&config.ui_language);
-        for (i, code) in SPEECH_CHOICES.iter().enumerate() {
-            let check = if language.code() == *code {
-                MF_CHECKED
-            } else {
-                Default::default()
-            };
+    let mut menu = Vec::new();
+    let entry = |id: usize, label: &str, checked: bool| Item::Entry {
+        id,
+        label: label.to_string(),
+        checked,
+        enabled: true,
+    };
+    let greyed = |id: usize, label: &str| Item::Entry {
+        id,
+        label: label.to_string(),
+        checked: false,
+        enabled: false,
+    };
+    let submenu = |label: &str, items: Vec<Item>| Item::Submenu {
+        label: label.to_string(),
+        items,
+    };
+    menu.push(greyed(0, &format!("{} — {}", config.name, config.hotkey)));
+    menu.push(Item::Separator);
+    let models = choices
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| entry(ID_MODEL + i, &choice.name, i == current))
+        .collect();
+    menu.push(submenu(ui.model, models));
+    let state = State::load();
+    let language = state.language(&config.ui_language);
+    let languages = SPEECH_CHOICES
+        .iter()
+        .enumerate()
+        .map(|(i, code)| {
             let label = if *code == "es" { "Español" } else { "English" };
-            item(languages, MF_STRING | check, ID_SPEECH + i, label);
-        }
-        item(menu, MF_POPUP, languages.0 as usize, ui.speech_language);
-        if config.voice.speak {
-            let current = tts::voice_for(language, &config.voice, &state).1;
-            let mut online = false;
-            for (i, voice) in tts::VOICES.iter().enumerate() {
-                if voice.lang != language {
-                    continue;
-                }
-                if voice.online && !online {
-                    online = true;
-                    let _ = AppendMenuW(voices, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-                let check = if current == voice.id {
-                    MF_CHECKED
-                } else {
-                    Default::default()
-                };
-                let gender = if voice.female { ui.female } else { ui.male };
-                let label = if voice.online {
-                    format!("{} — {gender}, {}", voice.name, ui.online)
-                } else {
-                    format!("{} — {gender}", voice.name)
-                };
-                item(voices, MF_STRING | check, ID_VOICE + i, &label);
+            entry(ID_SPEECH + i, label, language.code() == *code)
+        })
+        .collect();
+    menu.push(submenu(ui.speech_language, languages));
+    if config.voice.speak {
+        let current = tts::voice_for(language, &config.voice, &state).1;
+        let mut online = false;
+        let mut voices = Vec::new();
+        for (i, voice) in tts::VOICES.iter().enumerate() {
+            if voice.lang != language {
+                continue;
             }
-            item(menu, MF_POPUP, voices.0 as usize, ui.voice);
-        } else {
-            let _ = DestroyMenu(voices);
-        }
-        let pace = State::load().pace;
-        for (i, choice) in Pace::ALL.iter().enumerate() {
-            let check = if pace == *choice {
-                MF_CHECKED
+            if voice.online && !online {
+                online = true;
+                voices.push(Item::Separator);
+            }
+            let gender = if voice.female { ui.female } else { ui.male };
+            let label = if voice.online {
+                format!("{} — {gender}, {}", voice.name, ui.online)
             } else {
-                Default::default()
+                format!("{} — {gender}", voice.name)
             };
-            item(paces, MF_STRING | check, ID_PACE + i, ui.paces[i]);
+            voices.push(entry(ID_VOICE + i, &label, current == voice.id));
         }
-        item(menu, MF_POPUP, paces.0 as usize, ui.action_speed);
-        let state = State::load();
-        for (i, style) in CaptionStyle::ALL.iter().enumerate() {
-            let check = if state.caption_style == *style {
-                MF_CHECKED
-            } else {
-                Default::default()
-            };
-            item(
-                captions,
-                MF_STRING | check,
+        menu.push(submenu(ui.voice, voices));
+    }
+    let paces = Pace::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| entry(ID_PACE + i, ui.paces[i], state.pace == *choice))
+        .collect();
+    menu.push(submenu(ui.action_speed, paces));
+    let mut captions: Vec<Item> = CaptionStyle::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, style)| {
+            entry(
                 ID_CAPTION_STYLE + i,
                 ui.caption_styles[i],
-            );
+                state.caption_style == *style,
+            )
+        })
+        .collect();
+    captions.push(Item::Separator);
+    captions.extend(CaptionSize::ALL.iter().enumerate().map(|(i, size)| {
+        entry(
+            ID_CAPTION_SIZE + i,
+            ui.caption_sizes[i],
+            state.caption_size == *size,
+        )
+    }));
+    menu.push(submenu(ui.caption, captions));
+    menu.push(if LOADED.load(Ordering::Relaxed) {
+        entry(ID_UNLOAD, ui.unload, false)
+    } else {
+        greyed(ID_UNLOAD, ui.unload)
+    });
+    menu.push(Item::Separator);
+    menu.push(entry(ID_CONFIG, ui.open_config, false));
+    menu.push(entry(ID_LOGS, ui.open_logs, false));
+    menu.push(entry(ID_LESSONS, ui.open_lessons, false));
+    menu.push(entry(ID_PREFERENCES, ui.open_preferences, false));
+    menu.push(entry(ID_FORGET, ui.forget_preferences, false));
+    menu.push(entry(ID_CLEAR, ui.clear_drawings, false));
+    if config.wake.enabled {
+        let names: Vec<String> = config
+            .wake
+            .words
+            .iter()
+            .map(|w| format!("“{}”", wake::display_name(w)))
+            .collect();
+        menu.push(entry(
+            ID_WAKE,
+            &format!("{} {}", ui.listen_for, names.join(" / ")),
+            listening,
+        ));
+        if listening {
+            menu.push(entry(
+                ID_WAKE_MEDIA,
+                ui.wake_during_media,
+                !state.wake_media_off,
+            ));
         }
-        let _ = AppendMenuW(captions, MF_SEPARATOR, 0, PCWSTR::null());
-        for (i, size) in CaptionSize::ALL.iter().enumerate() {
-            let check = if state.caption_size == *size {
-                MF_CHECKED
-            } else {
-                Default::default()
-            };
-            item(
-                captions,
-                MF_STRING | check,
-                ID_CAPTION_SIZE + i,
-                ui.caption_sizes[i],
-            );
-        }
-        item(menu, MF_POPUP, captions.0 as usize, ui.caption);
-        let loaded = if LOADED.load(Ordering::Relaxed) {
-            Default::default()
-        } else {
-            MF_GRAYED
-        };
-        item(menu, MF_STRING | loaded, ID_UNLOAD, ui.unload);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        item(menu, MF_STRING, ID_CONFIG, ui.open_config);
-        item(menu, MF_STRING, ID_LOGS, ui.open_logs);
-        item(menu, MF_STRING, ID_LESSONS, ui.open_lessons);
-        item(menu, MF_STRING, ID_PREFERENCES, ui.open_preferences);
-        item(menu, MF_STRING, ID_FORGET, ui.forget_preferences);
-        item(menu, MF_STRING, ID_CLEAR, ui.clear_drawings);
-        if config.wake.enabled {
-            let check = if listening {
-                MF_CHECKED
-            } else {
-                Default::default()
-            };
-            let names: Vec<String> = config
-                .wake
-                .words
-                .iter()
-                .map(|w| format!("“{}”", wake::display_name(w)))
-                .collect();
-            item(
-                menu,
-                MF_STRING | check,
-                ID_WAKE,
-                &format!("{} {}", ui.listen_for, names.join(" / ")),
-            );
-            if listening {
-                let check = if State::load().wake_media_off {
-                    Default::default()
-                } else {
-                    MF_CHECKED
-                };
-                item(menu, MF_STRING | check, ID_WAKE_MEDIA, ui.wake_during_media);
-            }
-        }
-        if config.voice.speak {
-            let check = if State::load().speak_off {
-                Default::default()
-            } else {
-                MF_CHECKED
-            };
-            item(menu, MF_STRING | check, ID_SPEAK, ui.speak_answers);
-        }
-        let check = if State::load().obey_off {
-            Default::default()
-        } else {
-            MF_CHECKED
-        };
-        item(menu, MF_STRING | check, ID_OBEY, ui.obey);
-        // Only when the settings let the model think at all.
-        if config.do_thinking {
-            let check = if State::load().quick_steps {
-                Default::default()
-            } else {
-                MF_CHECKED
-            };
-            item(menu, MF_STRING | check, ID_THINK, ui.think_steps);
-        }
-        let check = if State::load().finish_unchecked {
-            MF_CHECKED
-        } else {
-            Default::default()
-        };
-        item(menu, MF_STRING | check, ID_FINISH, ui.finish_unchecked);
-        let check = if autostart_on {
-            MF_CHECKED
-        } else {
-            Default::default()
-        };
-        item(menu, MF_STRING | check, ID_AUTOSTART, ui.autostart);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        item(menu, MF_STRING, ID_QUIT, ui.quit);
+    }
+    if config.voice.speak {
+        menu.push(entry(ID_SPEAK, ui.speak_answers, !state.speak_off));
+    }
+    menu.push(entry(ID_OBEY, ui.obey, !state.obey_off));
+    // Only when the settings let the model think at all.
+    if config.do_thinking {
+        menu.push(entry(ID_THINK, ui.think_steps, !state.quick_steps));
+    }
+    menu.push(entry(
+        ID_FINISH,
+        ui.finish_unchecked,
+        state.finish_unchecked,
+    ));
+    menu.push(entry(ID_AUTOSTART, ui.autostart, autostart_on));
+    menu.push(Item::Separator);
+    menu.push(entry(ID_QUIT, ui.quit, false));
 
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
-        // Without this the menu does not close when the user clicks elsewhere.
-        let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
-            at.x,
-            at.y,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu); // and the submenu with it
-        chosen.0 as usize
-    };
+    let chosen = tray.menu(&menu);
 
     match chosen {
         0 => {}
@@ -1612,7 +1361,10 @@ fn show_menu(hwnd: HWND) {
                 warn!("could not save the menu's state: {e:#}");
             }
         }
-        ID_QUIT => quit(),
+        ID_QUIT => {
+            quit();
+            return true;
+        }
         id if (ID_VOICE..ID_VOICE + tts::VOICES.len()).contains(&id) => {
             let voice = &tts::VOICES[id - ID_VOICE];
             info!("voice for {:?}: {}", voice.lang, voice.id);
@@ -1686,28 +1438,23 @@ fn show_menu(hwnd: HWND) {
             tip_config.models = vec![choice.clone()];
             with_app(|app| {
                 app.tip = tooltip(&tip_config);
-                modify_icon(app.hwnd, app.icons[phase() as usize], &app.tip);
                 let _ = app.jobs.send(Job::Reload);
             });
+            show_icon();
         }
         _ => {}
     }
+    false
 }
 
 fn quit() {
     with_app(|app| {
         app.flags.cancel.store(true, Ordering::Relaxed);
         let _ = app.jobs.send(Job::Quit);
-        let data = tray_data(app.hwnd);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            let _ = DestroyWindow(app.hwnd);
-        }
     });
 }
 
-/// "Wayfinder — Ctrl+Alt+Space" and the model in use.
-/// Opens the settings window (`wayfinder.exe --settings`), at `section` when given.
+/// Opens the settings window (`wayfinder --settings`), at `section` when given.
 fn open_settings(section: Option<&str>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -1735,9 +1482,9 @@ fn on_settings_saved(caption: bool) {
     info!("the settings window saved");
     with_app(|app| {
         app.tip = tooltip(&config);
-        modify_icon(app.hwnd, app.icons[phase() as usize], &app.tip);
         let _ = app.jobs.send(Job::Reload);
     });
+    show_icon();
     if caption {
         let state = State::load();
         let ui = strings::interface(&config.ui_language);
@@ -1751,88 +1498,43 @@ fn on_settings_saved(caption: bool) {
     }
 }
 
+/// "Wayfinder — Ctrl+Alt+Space" and the model in use.
 fn tooltip(config: &Config) -> String {
     let choices = config.model_choices();
     let model = &choices[State::load().model_index(&choices)].name;
     format!("{} — {}\n{model}", config.name, config.hotkey)
 }
 
-fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        ..Default::default()
-    }
-}
-
-fn copy_wide(dst: &mut [u16], text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
-    dst[..wide.len()].copy_from_slice(&wide);
-    dst[wide.len()] = 0;
-}
-
-fn add_tray_icon() {
+/// The tray's icon for the phase, with its tip.
+fn show_icon() {
     with_app(|app| {
-        let mut data = tray_data(app.hwnd);
-        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        data.uCallbackMessage = WM_TRAY;
-        data.hIcon = app.icons[phase() as usize];
-        copy_wide(&mut data.szTip, &app.tip);
-        unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-                warn!("could not add the tray icon");
-            }
+        let icon = &app.icons[phase() as usize];
+        if let Err(e) = app.tray.show(icon, icon::SIZE, &app.tip) {
+            warn!("could not show the tray icon: {e:#}");
         }
     });
 }
 
-fn modify_icon(hwnd: HWND, icon: HICON, tip: &str) {
-    let mut data = tray_data(hwnd);
-    data.uFlags = NIF_ICON | NIF_TIP;
-    data.hIcon = icon;
-    copy_wide(&mut data.szTip, tip);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
-}
-
-/// A Windows notification from the tray icon.
+/// A desktop notification from the tray icon.
 fn balloon(title: &str, text: &str) {
     warn!("{text}");
-    let mut data = tray_data(main_hwnd());
-    data.uFlags = NIF_INFO;
-    data.dwInfoFlags = NIIF_WARNING;
-    copy_wide(&mut data.szInfoTitle, title);
-    copy_wide(&mut data.szInfo, text);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    if let Some(tray) = with_app(|app| app.tray.clone())
+        && let Err(e) = tray.notify(title, text)
+    {
+        warn!("{e:#}");
     }
 }
 
-/// Opens a file or folder with its usual program; a settings file with no program for `.toml`
-/// opens in Notepad.
+/// Opens a file or folder with its usual program.
 pub fn open(path: &Path) {
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &HSTRING::from(path.as_os_str()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize <= 32 {
-        let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+    if let Err(e) = shell::open(path) {
+        warn!("{e:#}");
     }
 }
 
 fn post_phase(phase: Phase) {
     PHASE.store(phase as u8, Ordering::Relaxed);
-    unsafe {
-        let _ = PostMessageW(Some(main_hwnd()), WM_PHASE, WPARAM(0), LPARAM(0));
-    }
+    post(Event::Phase);
 }
 
 /// The worker thread: runs requests one at a time and unloads idle models.
@@ -1865,13 +1567,6 @@ fn work(
     assistant.resident = true;
     assistant.gate = Arc::new(AppGate);
     assistant.wake = Some(wake);
-    // The guest agents in VMs connect here; read when a VM's window is in front.
-    if assistant.config.vm.enabled {
-        match guest::Hub::start(guest::loopback()) {
-            Ok(hub) => assistant.vms = Some(Arc::new(hub)),
-            Err(e) => warn!("VMs are off: {e:#}"),
-        }
-    }
 
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {
@@ -1891,9 +1586,7 @@ fn work(
             Job::Ask(window, mode) => {
                 ask(&mut assistant, window, &flags, mode);
                 if assistant.awaiting_click() {
-                    unsafe {
-                        let _ = PostMessageW(Some(main_hwnd()), WM_WATCH, WPARAM(0), LPARAM(0));
-                    }
+                    post(Event::Watch);
                 }
             }
             Job::Click(x, y) => assistant.clicked(x, y),
@@ -1939,25 +1632,23 @@ mod tests {
 
     #[test]
     fn a_process_is_waited_for_until_it_has_ended() {
-        // Windows' ping waits a second between one answer and the next: a process that lasts.
-        let start = |answers: &str| {
-            std::process::Command::new("ping")
-                .args(["-n", answers, "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
+        let start = |seconds: &str| {
+            std::process::Command::new("sleep")
+                .arg(seconds)
                 .spawn()
                 .unwrap()
         };
         let mut long = start("30");
-        let running = Running::open(long.id()).unwrap();
+        let running = process::Handle::open(long.id()).unwrap();
         assert!(!running.ended_within(Duration::from_millis(100)));
         long.kill().unwrap();
         assert!(running.ended_within(Duration::from_secs(10)));
         long.wait().unwrap();
 
-        let mut short = start("2");
-        let running = Running::open(short.id()).unwrap();
+        let mut short = start("1");
+        let running = process::Handle::open(short.id()).unwrap();
         assert!(running.ended_within(Duration::from_secs(20)));
-        assert!(matches!(short.try_wait(), Ok(Some(_))), "it had ended");
+        short.wait().unwrap();
     }
 
     #[test]
@@ -1974,6 +1665,7 @@ mod tests {
         let enter = 0x0D;
         assert_eq!(key_confirms(enter, enter, KeyFrom::Keyboard), Some(true));
         assert_eq!(key_confirms(enter, enter, KeyFrom::Program), None);
+        assert_eq!(key_confirms(enter, enter, KeyFrom::Wayfinder), None);
         // Any other key is a no, whoever sends it.
         assert_eq!(key_confirms(0x41, enter, KeyFrom::Keyboard), Some(false));
         assert_eq!(key_confirms(0x41, enter, KeyFrom::Program), Some(false));
@@ -1983,22 +1675,21 @@ mod tests {
 
     #[test]
     fn a_locked_pc_does_not_listen_and_an_unlocked_one_does_as_before() {
-        use windows::Win32::UI::WindowsAndMessaging::WTS_REMOTE_DISCONNECT;
         let mut lock = Lock {
             locked: false,
             listened: false,
         };
-        assert_eq!(lock.change(WTS_SESSION_LOCK, true), OnLock::Stop);
+        assert_eq!(lock.change(SessionChange::Locked, true), OnLock::Stop);
         assert!(lock.locked);
         // Said twice, or another change of the session (a remote desktop that disconnects).
-        assert_eq!(lock.change(WTS_SESSION_LOCK, false), OnLock::Nothing);
-        assert_eq!(lock.change(WTS_REMOTE_DISCONNECT, false), OnLock::Nothing);
+        assert_eq!(lock.change(SessionChange::Locked, false), OnLock::Nothing);
+        assert_eq!(lock.change(SessionChange::Other, false), OnLock::Nothing);
         assert!(lock.locked);
-        assert_eq!(lock.change(WTS_SESSION_UNLOCK, false), OnLock::Listen);
+        assert_eq!(lock.change(SessionChange::Unlocked, false), OnLock::Listen);
         assert!(!lock.locked);
         // With the wake word off, a request is dropped all the same and nothing listens after.
-        assert_eq!(lock.change(WTS_SESSION_LOCK, false), OnLock::Stop);
-        assert_eq!(lock.change(WTS_SESSION_UNLOCK, false), OnLock::Nothing);
+        assert_eq!(lock.change(SessionChange::Locked, false), OnLock::Stop);
+        assert_eq!(lock.change(SessionChange::Unlocked, false), OnLock::Nothing);
         assert!(!lock.locked);
     }
 
@@ -2040,7 +1731,7 @@ mod tests {
         let mut esc = Esc::NEW;
         let mut key = |pressed, time| esc.key(pressed, time, Phase::Thinking, false);
         assert_eq!(key(true, u32::MAX - 10), EscKey::Cancel);
-        // Windows' clock goes around: still a repeat of the same press.
+        // The clock goes around: still a repeat of the same press.
         assert_eq!(key(true, 400), EscKey::Take);
         assert_eq!(key(true, 60_000), EscKey::Pass);
         assert_eq!(key(false, 60_100), EscKey::Pass);
@@ -2053,13 +1744,5 @@ mod tests {
         assert!(held.is_held(1000));
         assert!(!held.is_held(60_000));
         assert!(!Esc::NEW.is_held(1000));
-    }
-
-    #[test]
-    fn long_text_is_cut_to_fit_and_ends_with_nul() {
-        let mut tip = [1u16; 8];
-        copy_wide(&mut tip, "Wayfinder — Ctrl+Alt+Space");
-        assert_eq!(String::from_utf16_lossy(&tip[..7]), "Wayfind");
-        assert_eq!(tip[7], 0);
     }
 }

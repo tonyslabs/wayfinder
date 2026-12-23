@@ -17,29 +17,14 @@
 
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use crate::apps;
+use crate::platform::media::{self as platform, Session};
+use crate::strings::Strings;
 use anyhow::{Context, Result};
 use log::{info, warn};
 use serde::Deserialize;
-use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession as Session,
-    GlobalSystemMediaTransportControlsSessionManager as Manager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
-};
-use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{
-    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
-    MMDeviceEnumerator, eMultimedia, eRender,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
-use windows::core::Interface;
-
-use crate::apps;
-use crate::strings::Strings;
 
 /// What a media request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,50 +854,39 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
         }
         return volume(level, request.player, say);
     }
-    let manager = Manager::RequestAsync()?
-        .join()
-        .context("reading Windows' media sessions")?;
-    let Some(session) = pick(&manager, request.player)? else {
+    let Some(session) = pick(request.player).context("reading the media players")? else {
         return match (request.action, request.player) {
-            (Action::Play, player) => open_and_play(&manager, player, default_app, say),
+            (Action::Play, player) => open_and_play(player, default_app, say),
             (_, _) if request.bare => Ok(None),
             (_, Some(player)) => Ok(shown(say.media_not_open.replace("{app}", &player.name))),
             (_, None) => Ok(shown(say.media_nothing)),
         };
     };
-    let info = session.GetPlaybackInfo()?;
-    let playing = info.PlaybackStatus()? == PlaybackStatus::Playing;
+    let state = session.info()?;
+    let playing = state.playing;
     if request.bare && !playing && request.action != Action::Play {
         return Ok(None);
     }
-    let controls = info.Controls()?;
-    info!(
-        "media: {:?} on {}",
-        request.action,
-        session
-            .SourceAppUserModelId()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
+    info!("media: {:?} on {}", request.action, session.app_id());
     let reply = match request.action {
         Action::Play => {
-            if !playing && !session.TryPlayAsync()?.join()? {
+            if !playing && !session.play()? {
                 return Ok(None);
             }
             shown(say.media_playing.replace("{what}", &now_playing(&session)))
         }
         Action::Pause => {
-            if playing && !session.TryPauseAsync()?.join()? {
+            if playing && !session.pause()? {
                 return Ok(None);
             }
             shown(say.media_paused)
         }
         Action::Next => {
-            if !controls.IsNextEnabled()? {
+            if !state.can_next {
                 return Ok(None);
             }
             let before = now_playing(&session);
-            if !session.TrySkipNextAsync()?.join()? {
+            if !session.next()? {
                 return Ok(None);
             }
             shown(
@@ -921,16 +895,16 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
             )
         }
         Action::Previous => {
-            if !controls.IsPreviousEnabled()? {
+            if !state.can_previous {
                 return Ok(None);
             }
             let before = now_playing(&session);
             // Most players go back to the song's start when it has played a few seconds: from
             // its start, "previous" is the song before.
-            if controls.IsPlaybackPositionEnabled()? {
-                let _ = session.TryChangePlaybackPositionAsync(0)?.join();
+            if state.can_seek {
+                let _ = session.seek_to(Duration::ZERO);
             }
-            if !session.TrySkipPreviousAsync()?.join()? {
+            if !session.previous()? {
                 return Ok(None);
             }
             shown(
@@ -939,30 +913,23 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
             )
         }
         Action::Restart => {
-            let done = if controls.IsPlaybackPositionEnabled()? {
-                session.TryChangePlaybackPositionAsync(0)?.join()?
-            } else {
-                false
-            };
-            if !done {
+            if !(state.can_seek && session.seek_to(Duration::ZERO)?) {
                 return Ok(None);
             }
             shown(say.media_restart)
         }
         Action::Seek(seconds) => {
-            if !controls.IsPlaybackPositionEnabled()? {
+            if !state.can_seek {
                 return Ok(None);
             }
-            let timeline = session.GetTimelineProperties()?;
-            let mut at = timeline.Position()?.duration;
-            if playing {
-                // The position is as of its last update; it has kept moving since.
-                let updated = timeline.LastUpdatedTime()?.universal_time;
-                at += (now_ticks() - updated).max(0);
-            }
-            let end = timeline.EndTime()?.duration;
-            let to = (at + seconds as i64 * TICKS_PER_SECOND).clamp(0, end.max(0));
-            if !session.TryChangePlaybackPositionAsync(to)?.join()? {
+            let (at, end) = session.position()?;
+            let by = Duration::from_secs(seconds.unsigned_abs().into());
+            let to = if seconds < 0 {
+                at.saturating_sub(by)
+            } else {
+                (at + by).min(end)
+            };
+            if !session.seek_to(to)? {
                 return Ok(None);
             }
             let n = seconds.unsigned_abs().to_string();
@@ -973,16 +940,12 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
             };
             shown(text.replace("{n}", &n))
         }
-        Action::Shuffle(state) => {
-            if !controls.IsShuffleEnabled()? {
+        Action::Shuffle(wanted) => {
+            if !state.can_shuffle {
                 return Ok(None);
             }
-            let active = info
-                .IsShuffleActive()
-                .and_then(|r| r.Value())
-                .unwrap_or(false);
-            let on = state.unwrap_or(!active);
-            if !session.TryChangeShuffleActiveAsync(on)?.join()? {
+            let on = wanted.unwrap_or(!state.shuffle);
+            if !session.set_shuffle(on)? {
                 return Ok(None);
             }
             shown(if on {
@@ -992,15 +955,15 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
             })
         }
         Action::Repeat(mode) => {
-            if !controls.IsRepeatEnabled()? {
+            if !state.can_repeat {
                 return Ok(None);
             }
-            let (to, text) = match mode {
-                Repeat::Song => (RepeatMode::Track, say.media_repeat_song),
-                Repeat::List => (RepeatMode::List, say.media_repeat_list),
-                Repeat::Off => (RepeatMode::None, say.media_repeat_off),
+            let text = match mode {
+                Repeat::Song => say.media_repeat_song,
+                Repeat::List => say.media_repeat_list,
+                Repeat::Off => say.media_repeat_off,
             };
-            if !session.TryChangeAutoRepeatModeAsync(to)?.join()? {
+            if !session.set_repeat(mode)? {
                 return Ok(None);
             }
             shown(text)
@@ -1023,26 +986,14 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
 
 /// The session to act on: the named player's, else the one playing, else the one Windows shows
 /// in its media flyout (the most recent), else the first.
-fn pick(manager: &Manager, player: Option<&Player>) -> Result<Option<Session>> {
-    let list = manager.GetSessions()?;
-    let mut sessions = Vec::new();
-    for i in 0..list.Size()? {
-        sessions.push(list.GetAt(i)?);
-    }
-    let mine = |s: &Session| {
-        player.is_none_or(|p| {
-            p.has_session(
-                &s.SourceAppUserModelId()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            )
-        })
-    };
-    sessions.retain(|s| mine(s));
+fn pick(player: Option<&Player>) -> Result<Option<Session>> {
+    let mine = |s: &Session| player.is_none_or(|p| p.has_session(&s.app_id()));
+    let mut sessions = platform::sessions()?;
+    sessions.retain(&mine);
     if let Some(playing) = sessions.iter().find(|s| is_playing(s)) {
         return Ok(Some(playing.clone()));
     }
-    if let Ok(current) = manager.GetCurrentSession()
+    if let Some(current) = platform::current()
         && mine(&current)
     {
         return Ok(Some(current));
@@ -1050,39 +1001,20 @@ fn pick(manager: &Manager, player: Option<&Player>) -> Result<Option<Session>> {
     Ok(sessions.into_iter().next())
 }
 
-/// Whether any app plays media now (what Windows' media flyout shows as playing).
+/// Whether any app plays media now.
 pub fn anything_playing() -> bool {
-    let Ok(manager) = Manager::RequestAsync().and_then(|r| r.join()) else {
-        return false;
-    };
-    let Ok(list) = manager.GetSessions() else {
-        return false;
-    };
-    (0..list.Size().unwrap_or(0))
-        .filter_map(|i| list.GetAt(i).ok())
-        .any(|s| is_playing(&s))
+    platform::sessions().is_ok_and(|list| list.iter().any(is_playing))
 }
 
 fn is_playing(session: &Session) -> bool {
-    session
-        .GetPlaybackInfo()
-        .and_then(|i| i.PlaybackStatus())
-        .is_ok_and(|s| s == PlaybackStatus::Playing)
+    session.info().is_ok_and(|i| i.playing)
 }
 
 /// "Title — Artist" of what the session plays (the title alone when there is no artist).
 fn now_playing(session: &Session) -> String {
-    let Ok(properties) = session.TryGetMediaPropertiesAsync().and_then(|p| p.join()) else {
+    let Ok((title, artist)) = session.properties() else {
         return String::new();
     };
-    let title = properties
-        .Title()
-        .map(|t| t.to_string_lossy())
-        .unwrap_or_default();
-    let artist = properties
-        .Artist()
-        .map(|a| a.to_string_lossy())
-        .unwrap_or_default();
     match (title.trim(), artist.trim()) {
         ("", _) => String::new(),
         (title, "") => title.to_string(),
@@ -1090,7 +1022,7 @@ fn now_playing(session: &Session) -> String {
     }
 }
 
-/// What plays after a skip: players take a moment to tell Windows the new song.
+/// What plays after a skip: players take a moment to tell the new song.
 fn changed(session: &Session, before: &str) -> String {
     let started = Instant::now();
     loop {
@@ -1102,22 +1034,9 @@ fn changed(session: &Session, before: &str) -> String {
     }
 }
 
-/// Windows' time unit: 100 ns.
-const TICKS_PER_SECOND: i64 = 10_000_000;
-
-/// Now, in Windows' `DateTime` ticks (100 ns since 1601).
-fn now_ticks() -> i64 {
-    const UNIX_FROM_1601: i64 = 11_644_473_600;
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    (since.as_secs() as i64 + UNIX_FROM_1601) * TICKS_PER_SECOND + since.subsec_nanos() as i64 / 100
-}
-
 /// Nothing to play on: opens the player (the one named, else the default one) and plays. A web
 /// player only opens: a page does not play by itself.
 fn open_and_play(
-    manager: &Manager,
     player: Option<&'static Player>,
     default_app: &str,
     say: &Strings,
@@ -1140,8 +1059,8 @@ fn open_and_play(
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(15) {
         thread::sleep(Duration::from_millis(500));
-        if let Some(session) = pick(manager, player)?
-            && (is_playing(&session) || session.TryPlayAsync()?.join()?)
+        if let Some(session) = pick(player)?
+            && (is_playing(&session) || session.play()?)
         {
             // It accepted; it may need a moment to start.
             thread::sleep(Duration::from_millis(800));
@@ -1153,7 +1072,7 @@ fn open_and_play(
     Ok(shown(say.media_opening.replace("{app}", name)))
 }
 
-/// Windows' volume, or the named player's own in the mixer.
+/// The speakers' volume, or the named player's own in the mixer.
 fn volume(level: Volume, player: Option<&Player>, say: &Strings) -> Result<Option<Reply>> {
     // A new level from the current one, between 0 and 1.
     let to = |now: f32| -> f32 {
@@ -1168,64 +1087,44 @@ fn volume(level: Volume, player: Option<&Player>, say: &Strings) -> Result<Optio
     // A level set or changed is meant to be heard: only "mute" mutes.
     let mute = level == Volume::Mute;
     let percent = |v: f32| ((v * 100.0).round() as u32).to_string();
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .context("opening Windows' audio devices")?;
-        let device = devices
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .context("finding the speakers in use")?;
-        let Some(player) = player else {
-            let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-            let new = to(endpoint.GetMasterVolumeLevelScalar()?);
-            if !matches!(level, Volume::Mute | Volume::Unmute) {
-                endpoint.SetMasterVolumeLevelScalar(new, std::ptr::null())?;
-            }
-            endpoint.SetMute(mute, std::ptr::null())?;
-            info!("media: Windows' volume {}%", percent(new));
-            return Ok(shown(match level {
-                Volume::Mute => say.media_muted.to_string(),
-                Volume::Unmute => say.media_unmuted.to_string(),
-                _ => say.media_volume.replace("{n}", &percent(new)),
-            }));
-        };
-        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-        let list = manager.GetSessionEnumerator()?;
-        let mut set = None;
-        for i in 0..list.GetCount()? {
-            let Ok(control) = list.GetSession(i) else {
-                continue;
-            };
-            let Ok(pid) = control
-                .cast::<IAudioSessionControl2>()
-                .and_then(|c| c.GetProcessId())
-            else {
-                continue;
-            };
-            if !crate::uia::process_name(pid).is_ok_and(|exe| player.has_process(&exe)) {
-                continue;
-            }
-            let volume: ISimpleAudioVolume = control.cast()?;
-            let new = to(volume.GetMasterVolume()?);
-            if !matches!(level, Volume::Mute | Volume::Unmute) {
-                volume.SetMasterVolume(new, std::ptr::null())?;
-            }
-            volume.SetMute(mute, std::ptr::null())?;
-            set = Some(new);
+    let Some(player) = player else {
+        let speakers = platform::speakers().context("finding the speakers in use")?;
+        let new = to(speakers.level()?);
+        if !matches!(level, Volume::Mute | Volume::Unmute) {
+            speakers.set_level(new)?;
         }
-        let Some(new) = set else {
-            return Ok(shown(say.media_not_open.replace("{app}", &player.name)));
-        };
-        info!("media: {}'s volume {}%", player.name, percent(new));
-        Ok(shown(match level {
-            Volume::Mute => format!("{}: {}", player.name, say.media_muted),
-            Volume::Unmute => format!("{}: {}", player.name, say.media_unmuted),
-            _ => say
-                .media_app_volume
-                .replace("{app}", &player.name)
-                .replace("{n}", &percent(new)),
-        }))
+        speakers.set_mute(mute)?;
+        info!("media: the volume {}%", percent(new));
+        return Ok(shown(match level {
+            Volume::Mute => say.media_muted.to_string(),
+            Volume::Unmute => say.media_unmuted.to_string(),
+            _ => say.media_volume.replace("{n}", &percent(new)),
+        }));
+    };
+    let mut set = None;
+    for (pid, app) in platform::apps()? {
+        if !crate::uia::process_name(pid).is_ok_and(|exe| player.has_process(&exe)) {
+            continue;
+        }
+        let new = to(app.level()?);
+        if !matches!(level, Volume::Mute | Volume::Unmute) {
+            app.set_level(new)?;
+        }
+        app.set_mute(mute)?;
+        set = Some(new);
     }
+    let Some(new) = set else {
+        return Ok(shown(say.media_not_open.replace("{app}", &player.name)));
+    };
+    info!("media: {}'s volume {}%", player.name, percent(new));
+    Ok(shown(match level {
+        Volume::Mute => format!("{}: {}", player.name, say.media_muted),
+        Volume::Unmute => format!("{}: {}", player.name, say.media_unmuted),
+        _ => say
+            .media_app_volume
+            .replace("{app}", &player.name)
+            .replace("{n}", &percent(new)),
+    }))
 }
 
 /// "Play Patience by Tame Impala", "pon Kanye West en Spotify": something to look for in a

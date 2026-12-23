@@ -5,16 +5,13 @@
 //! has desktop programs and Store apps alike, in the language of Windows) and started through
 //! `shell:AppsFolder`, as a click in the Start menu would.
 
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::Deserialize;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::platform::shell;
 
 /// Names people use for the apps every Windows has, and what starts them.
 const EVERYDAY: &[(&[&str], &str)] = &[
@@ -415,54 +412,13 @@ fn start_apps(fresh: bool) -> Result<Vec<StartApp>> {
     {
         return Ok(apps.clone());
     }
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-             Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("asking Windows for the Start menu's apps")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let text = text.trim();
-    // One app comes as an object, several as a list.
-    let apps: Vec<StartApp> = if text.starts_with('{') {
-        vec![serde_json::from_str(text)?]
-    } else {
-        serde_json::from_str(text).context("reading the Start menu's apps")?
-    };
+    let apps = shell::installed_apps()?;
     *kept = Some((Instant::now(), apps.clone()));
     Ok(apps)
 }
 
 pub(crate) fn launch(program: &str, arguments: Option<&str>) -> Result<()> {
-    unsafe {
-        // The new window may come to the front although Wayfinder is not in front itself.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let arguments = arguments.map(HSTRING::from);
-        let done = ShellExecuteW(
-            None,
-            w!("open"),
-            &HSTRING::from(program),
-            arguments
-                .as_ref()
-                .map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        // ShellExecute's own convention: more than 32 means it started.
-        if done.0 as usize <= 32 {
-            bail!(
-                "Windows could not start \"{program}\" (error {})",
-                done.0 as usize
-            );
-        }
-    }
-    Ok(())
+    shell::launch(program, arguments)
 }
 
 #[cfg(test)]

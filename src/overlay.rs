@@ -4,51 +4,26 @@
 //!   label next to it;
 //! - a **status pill** under the window it is working on: "Listening…", "Thinking…", the answer.
 //!
-//! Both are layered windows: transparent per pixel, always on top, never focused and click-through
-//! (`WS_EX_TRANSPARENT`), so they never get in the way of the mouse. They are also excluded from
-//! screen capture (`WDA_EXCLUDEFROMCAPTURE`): Wayfinder's own screenshots, screen recordings
-//! and screen sharing see the screen without them, so the model never reads its own ring back as
-//! part of an app.
+//! Both are windows transparent per pixel, always on top, never focused and click-through, so
+//! they never get in the way of the mouse. Wayfinder's own screenshots see the screen without
+//! them, so the model never reads its own ring back as part of an app.
 //!
-//! The windows live on their own thread with its own message loop. Other threads send commands
-//! through a channel and wake that thread with a thread message.
+//! The windows live on their own thread; other threads send it commands through a channel.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use crate::config::{CaptionSize, CaptionStyle};
+use crate::platform::{self, input, overlay::Surface};
+use crate::text::{Fonts, Pen, Weight};
+use crate::uia::Rect;
+use crate::{capture, glass};
+use anyhow::{Context, Result};
 use tiny_skia::{
     Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
-use windows::Win32::Foundation::{
-    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
-    WPARAM,
-};
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC,
-    SelectObject,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    HTTRANSPARENT, HWND_TOPMOST, KillTimer, MSG, PostThreadMessageW, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP,
-    WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-};
-use windows::core::w;
-
-use crate::config::{CaptionSize, CaptionStyle};
-use crate::text::{Fonts, Pen, Weight};
-use crate::uia::Rect;
-use crate::{capture, glass};
 
 const ACCENT: [u8; 4] = [255, 61, 127, 255];
 const RING_SHADOW: [u8; 4] = [0, 0, 0, 110];
@@ -60,7 +35,7 @@ const TEXT: [u8; 4] = [255, 255, 255, 245];
 /// How long the ring pulses after it appears, and the length of one pulse.
 const PULSE_SECONDS: f32 = 1.8;
 const PULSE_PERIOD: f32 = 0.6;
-const FRAME_MS: u32 = 33;
+const FRAME: Duration = Duration::from_millis(33);
 /// How often the glass behind the caption is copied and blurred again while it stays on screen:
 /// often enough to follow a page that scrolls behind it, rarely enough to cost next to nothing.
 const GLASS_REFRESH: Duration = Duration::from_millis(300);
@@ -168,7 +143,6 @@ enum Command {
 
 pub struct Overlay {
     tx: Sender<Command>,
-    thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -181,19 +155,18 @@ impl Overlay {
                 .name("overlay".into())
                 .spawn(move || match Ui::new(&options) {
                     Ok(mut ui) => {
-                        let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
+                        let _ = ready_tx.send(Ok(()));
                         ui.run(&rx);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                     }
                 })?;
-        let thread_id = ready_rx
+        ready_rx
             .recv()
             .context("the overlay thread did not start")??;
         Ok(Self {
             tx,
-            thread_id,
             thread: Some(thread),
         })
     }
@@ -256,7 +229,6 @@ impl Overlay {
     pub fn remote(&self) -> Remote {
         Remote {
             tx: self.tx.clone(),
-            thread_id: self.thread_id,
         }
     }
 
@@ -269,18 +241,13 @@ impl Overlay {
     }
 
     fn send(&self, command: Command) {
-        if self.tx.send(command).is_ok() {
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
-            }
-        }
+        let _ = self.tx.send(command);
     }
 }
 
 #[derive(Clone)]
 pub struct Remote {
     tx: Sender<Command>,
-    thread_id: u32,
 }
 
 impl Remote {
@@ -309,11 +276,7 @@ impl Remote {
     }
 
     fn send(&self, command: Command) {
-        if self.tx.send(command).is_ok() {
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
-            }
-        }
+        let _ = self.tx.send(command);
     }
 }
 
@@ -376,7 +339,6 @@ struct Ui {
     pill_state: Option<PillState>,
     cursor: Layer,
     cursor_state: Option<CursorState>,
-    timer: usize,
     quit_when_idle: bool,
 }
 
@@ -418,38 +380,21 @@ fn ease(t: f32) -> f32 {
 }
 
 struct Layer {
-    hwnd: HWND,
+    surface: Surface,
     visible: bool,
 }
 
 impl Layer {
     fn present(&mut self, pixmap: &Pixmap, left: i32, top: i32) {
-        if let Err(e) = present(self.hwnd, pixmap, left, top) {
-            log::warn!("overlay: {e:#}");
-            return;
-        }
-        if !self.visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            self.visible = true;
+        match self.surface.present(pixmap, left, top) {
+            Ok(()) => self.visible = true,
+            Err(e) => log::warn!("overlay: {e:#}"),
         }
     }
 
     fn hide(&mut self) {
         if self.visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            self.surface.hide();
             self.visible = false;
         }
     }
@@ -457,104 +402,66 @@ impl Layer {
 
 impl Ui {
     fn new(options: &Options) -> Result<Self> {
-        unsafe {
-            let instance = GetModuleHandleW(None)?;
-            let class = w!("WayfinderOverlay");
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(wndproc),
-                hInstance: instance.into(),
-                lpszClassName: class,
-                ..Default::default()
-            };
-            if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                bail!("could not register the overlay window class");
-            }
-            let make = || -> Result<Layer> {
-                let hwnd = CreateWindowExW(
-                    WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_TOPMOST
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_NOACTIVATE,
-                    class,
-                    w!("Wayfinder"),
-                    WS_POPUP,
-                    0,
-                    0,
-                    1,
-                    1,
-                    None,
-                    None,
-                    Some(instance.into()),
-                    None,
-                )?;
-                if !options.visible_to_capture
-                    && let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-                {
-                    log::warn!("the overlay could not be hidden from screen capture: {e}");
-                }
-                Ok(Layer {
-                    hwnd,
-                    visible: false,
-                })
-            };
-            let mut rings = Vec::with_capacity(MAX_MARKS);
-            for _ in 0..MAX_MARKS {
-                rings.push(make()?);
-            }
-            let accent = options
-                .accent
-                .map(|[r, g, b]| [r, g, b, 255])
-                .unwrap_or(ACCENT);
-            Ok(Self {
-                fonts: Fonts::load(),
-                point_seconds: options.point_seconds.max(1.0),
-                accent,
-                caption: options.caption,
-                visible_to_capture: options.visible_to_capture,
-                glass: None,
-                rings,
-                pill: make()?,
-                points: Vec::new(),
-                next_number: 1,
-                pill_state: None,
-                cursor: make()?,
-                cursor_state: None,
-                timer: 0,
-                quit_when_idle: false,
+        let make = || -> Result<Layer> {
+            Ok(Layer {
+                surface: Surface::create(options.visible_to_capture)?,
+                visible: false,
             })
+        };
+        let mut rings = Vec::with_capacity(MAX_MARKS);
+        for _ in 0..MAX_MARKS {
+            rings.push(make()?);
         }
+        let accent = options
+            .accent
+            .map(|[r, g, b]| [r, g, b, 255])
+            .unwrap_or(ACCENT);
+        Ok(Self {
+            fonts: Fonts::load(),
+            point_seconds: options.point_seconds.max(1.0),
+            accent,
+            caption: options.caption,
+            visible_to_capture: options.visible_to_capture,
+            glass: None,
+            rings,
+            pill: make()?,
+            points: Vec::new(),
+            next_number: 1,
+            pill_state: None,
+            cursor: make()?,
+            cursor_state: None,
+            quit_when_idle: false,
+        })
     }
 
     fn run(&mut self, rx: &Receiver<Command>) {
-        let mut msg = MSG::default();
+        // When the next frame is due, while something is on screen.
+        let mut frame: Option<Instant> = None;
         loop {
-            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
-                return;
-            }
-            if msg.hwnd.is_invalid() {
-                match msg.message {
-                    WM_APP => {
-                        while let Ok(command) = rx.try_recv() {
-                            if !self.apply(command) {
-                                return;
-                            }
-                        }
+            let got = match frame {
+                Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match got {
+                Ok(command) => {
+                    if !self.apply(command) {
+                        return;
                     }
-                    WM_TIMER => self.tick(),
-                    _ => {}
                 }
-                if self.quit_when_idle
-                    && self.points.is_empty()
-                    && self.pill_state.is_none()
-                    && self.cursor_state.is_none()
-                {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if frame.is_some_and(|due| Instant::now() >= due) {
+                self.tick();
+                frame = None;
+            }
+            if !self.busy() {
+                frame = None;
+                if self.quit_when_idle {
                     return;
                 }
-            }
-            unsafe {
-                DispatchMessageW(&msg);
+            } else if frame.is_none() {
+                frame = Some(Instant::now() + FRAME);
             }
         }
     }
@@ -601,11 +508,8 @@ impl Ui {
                 let from = match &self.cursor_state {
                     Some(c) => c.at,
                     None => {
-                        let mut p = POINT::default();
-                        match unsafe { GetCursorPos(&mut p) } {
-                            Ok(()) => (p.x as f32, p.y as f32),
-                            Err(_) => (x as f32, y as f32),
-                        }
+                        let (px, py) = input::pointer().unwrap_or((x, y));
+                        (px as f32, py as f32)
                     }
                 };
                 self.cursor_state = Some(CursorState {
@@ -654,7 +558,6 @@ impl Ui {
             Command::QuitWhenIdle => self.quit_when_idle = true,
             Command::Quit => return false,
         }
-        self.update_timer();
         true
     }
 
@@ -761,7 +664,6 @@ impl Ui {
                 self.draw_pill();
             }
         }
-        self.update_timer();
     }
 
     /// While the caption is on screen and the overlay shows in captures, a new copy of the screen
@@ -771,17 +673,8 @@ impl Ui {
     }
 
     /// Frames run only while something is on screen.
-    fn update_timer(&mut self) {
-        let busy =
-            !self.points.is_empty() || self.pill_state.is_some() || self.cursor_state.is_some();
-        unsafe {
-            if busy && self.timer == 0 {
-                self.timer = SetTimer(None, 0, FRAME_MS, None);
-            } else if !busy && self.timer != 0 {
-                let _ = KillTimer(None, self.timer);
-                self.timer = 0;
-            }
-        }
+    fn busy(&self) -> bool {
+        !self.points.is_empty() || self.pill_state.is_some() || self.cursor_state.is_some()
     }
 
     fn draw_point(&mut self, index: usize) {
@@ -1361,28 +1254,6 @@ pub fn render_caption(
     Some(background)
 }
 
-impl Drop for Ui {
-    fn drop(&mut self) {
-        unsafe {
-            if self.timer != 0 {
-                let _ = KillTimer(None, self.timer);
-            }
-            for ring in &self.rings {
-                let _ = DestroyWindow(ring.hwnd);
-            }
-            let _ = DestroyWindow(self.cursor.hwnd);
-            let _ = DestroyWindow(self.pill.hwnd);
-        }
-    }
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        return LRESULT(HTTRANSPARENT as isize);
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
 /// The longest a caption that waits for the user stays: longer than any wait, which ends by
 /// replacing it. Only a caption that nobody replaced is taken down by this.
 const WAITING_LIMIT: Duration = Duration::from_secs(120);
@@ -1418,27 +1289,8 @@ struct Monitor {
 
 /// The work area (the screen minus the taskbar) and the scale of the monitor showing `rect`.
 fn monitor_for(rect: &Rect) -> Monitor {
-    unsafe {
-        let r = RECT {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        };
-        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        Monitor {
-            rect: info.rcMonitor.into(),
-            work: info.rcWork.into(),
-            scale: dpi_x.max(96) as f32 / 96.0,
-        }
-    }
+    let (rect, work, scale) = platform::overlay::monitor_for(rect);
+    Monitor { rect, work, scale }
 }
 
 /// A ring's place: `pad` pixels out from what it goes around.
@@ -1577,66 +1429,6 @@ fn stroke(pixmap: &mut Pixmap, path: &Path, rgba: [u8; 4], width: f32) {
         ..Default::default()
     };
     pixmap.stroke_path(path, &paint(rgba), &stroke, Transform::identity(), None);
-}
-
-/// Puts a premultiplied RGBA pixmap on a layered window at (left, top).
-fn present(hwnd: HWND, pixmap: &Pixmap, left: i32, top: i32) -> Result<()> {
-    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-    unsafe {
-        let screen = GetDC(None);
-        let memory = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // rows top to bottom
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let result = (|| -> Result<()> {
-            let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .context("CreateDIBSection")?;
-            let previous = SelectObject(memory, bitmap.into());
-            // Windows wants premultiplied BGRA; tiny-skia gives premultiplied RGBA.
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-            for (d, s) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(pixmap.data().as_chunks::<4>().0)
-            {
-                *d = [s[2], s[1], s[0], s[3]];
-            }
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let updated = UpdateLayeredWindow(
-                hwnd,
-                Some(screen),
-                Some(&POINT { x: left, y: top }),
-                Some(&SIZE { cx: w, cy: h }),
-                Some(memory),
-                Some(&POINT { x: 0, y: 0 }),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            SelectObject(memory, previous);
-            let _ = DeleteObject(bitmap.into());
-            updated.context("UpdateLayeredWindow")
-        })();
-        let _ = DeleteDC(memory);
-        ReleaseDC(None, screen);
-        result
-    }
 }
 
 #[cfg(test)]

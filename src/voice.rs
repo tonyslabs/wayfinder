@@ -44,7 +44,7 @@ use crate::strings::{self, Strings};
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
-use crate::{capture, guest, tts, uia};
+use crate::{capture, tts, uia};
 
 /// How a task came to be done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,8 +260,6 @@ struct Last {
     lang: Language,
     app: String,
     hwnd: isize,
-    /// The VM the window is in, if any.
-    vm: Option<Box<guest::Vm>>,
     private: bool,
     element: UiElement,
     reply: String,
@@ -298,8 +296,6 @@ pub struct Assistant {
     /// Shared with the wake-word listener, when there is one: a request started by a name reads
     /// the sound after it from there.
     pub wake: Option<Arc<wake::Shared>>,
-    /// The guest agents in this PC's VMs, when `[vm]` is on.
-    pub vms: Option<Arc<guest::Hub>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
     /// What the request being handled was heard as: kept in the conversation if the name cuts
@@ -351,12 +347,11 @@ fn is_listed_private(journal: &Journal, window: &ForegroundWindow) -> bool {
     })
 }
 
-/// Whether a window is private: it is in that list, or it is a VM's window seen from outside, when
-/// nobody says what the VM shows. This is the one rule for all of it: only a model on this PC sees
-/// a private window, only a voice on this PC says anything about it, nothing is learned from it,
-/// and the journal leaves its details out.
+/// Whether a window is private: it is in that list. This is the one rule for all of it: only a
+/// model on this PC sees a private window, only a voice on this PC says anything about it,
+/// nothing is learned from it, and the journal leaves its details out.
 fn is_private(journal: &Journal, window: &ForegroundWindow) -> bool {
-    guest::is_vm_window(window) || is_listed_private(journal, window)
+    is_listed_private(journal, window)
 }
 
 /// Notes in `saw` (see `Assistant::saw_private`) that `window`, which is looked at now, is private.
@@ -402,7 +397,6 @@ impl Assistant {
             journal,
             gate: Arc::new(NoGate),
             wake: None,
-            vms: None,
             overlay,
             claude: None,
             endpoint: None,
@@ -469,19 +463,10 @@ impl Assistant {
         self.heard = None;
         let anchor = Some(window.rect);
         let started = Stamp::now();
-        let host_private = self.is_private(&window);
-        let (result, private, process) = match self.see(window) {
-            Ok(window) => {
-                self.begins_in(&window);
-                let process = window.app.clone();
-                let result = self.ask_inner(window, flags, phase, mode);
-                (result, self.saw_private.get(), process)
-            }
-            Err(e) => {
-                drop(TapGuard::take(self.wake.as_ref()));
-                (Err(e), host_private, String::new())
-            }
-        };
+        self.begins_in(&window);
+        let process = window.app.clone();
+        let result = self.ask_inner(window, flags, phase, mode);
+        let private = self.saw_private.get();
         let result = flags.or_cancelled(result);
         // Read before Idle: the request the name starts next resets the flags.
         let cut = flags.cut.load(Ordering::Relaxed);
@@ -579,35 +564,33 @@ impl Assistant {
         if let Some(done) = self.media(request, lang, anchor) {
             return self.finish(Ok(done), flags, anchor);
         }
-        let result = match self.see(window) {
-            Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => {
-                let app = window.app.clone();
-                self.begins_in(&window);
-                let result = self.start_servers().and_then(|_| {
-                    let lang = State::load().language(&self.config.ui_language);
-                    if let Some(command) = preferences::command(request) {
-                        let anchor = Some(window.rect);
-                        self.preference(command, request, lang, anchor)
-                    } else if intent::wants_clear(request) {
-                        Ok(self.clear(request, lang))
-                    } else if let Some(named) = self.named_window(request, &window) {
-                        self.explain(request, lang, named, flags)
-                    } else if intent::wants_screen(request) {
-                        self.about_screen(request, lang, window, flags)
-                    } else if intent::wants_tour(request) {
-                        self.tour(request, lang, window, flags)
-                    } else if self.wants_words(request) {
-                        self.explain(request, lang, window, flags)
-                    } else {
-                        self.point(request, lang, window, flags, None)
-                    }
-                });
-                let result = flags.or_cancelled(result);
-                self.remember(&result, &app, self.saw_private.get());
-                result
-            }
-            Err(e) => Err(e),
+        let result = if self.blocked(&window) {
+            Ok(Outcome::Blocked)
+        } else {
+            let app = window.app.clone();
+            self.begins_in(&window);
+            let result = self.start_servers().and_then(|_| {
+                let lang = State::load().language(&self.config.ui_language);
+                if let Some(command) = preferences::command(request) {
+                    let anchor = Some(window.rect);
+                    self.preference(command, request, lang, anchor)
+                } else if intent::wants_clear(request) {
+                    Ok(self.clear(request, lang))
+                } else if let Some(named) = self.named_window(request, &window) {
+                    self.explain(request, lang, named, flags)
+                } else if intent::wants_screen(request) {
+                    self.about_screen(request, lang, window, flags)
+                } else if intent::wants_tour(request) {
+                    self.tour(request, lang, window, flags)
+                } else if self.wants_words(request) {
+                    self.explain(request, lang, window, flags)
+                } else {
+                    self.point(request, lang, window, flags, None)
+                }
+            });
+            let result = flags.or_cancelled(result);
+            self.remember(&result, &app, self.saw_private.get());
+            result
         };
         self.finish(result, flags, anchor)
     }
@@ -621,20 +604,18 @@ impl Assistant {
     ) -> Result<Outcome> {
         tts::stop();
         let anchor = Some(window.rect);
-        let result = match self.see(window) {
-            Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => {
-                let app = window.app.clone();
-                self.begins_in(&window);
-                let result = self.start_servers().and_then(|_| {
-                    let lang = State::load().language(&self.config.ui_language);
-                    self.do_task(task, lang, window, flags, &|_| {}, DoAs::Asked)
-                });
-                let result = flags.or_cancelled(result);
-                self.remember(&result, &app, self.saw_private.get());
-                result
-            }
-            Err(e) => Err(e),
+        let result = if self.blocked(&window) {
+            Ok(Outcome::Blocked)
+        } else {
+            let app = window.app.clone();
+            self.begins_in(&window);
+            let result = self.start_servers().and_then(|_| {
+                let lang = State::load().language(&self.config.ui_language);
+                self.do_task(task, lang, window, flags, &|_| {}, DoAs::Asked)
+            });
+            let result = flags.or_cancelled(result);
+            self.remember(&result, &app, self.saw_private.get());
+            result
         };
         self.finish(result, flags, anchor)
     }
@@ -1161,11 +1142,11 @@ impl Assistant {
     }
 
     /// Another open window the request names by its app or the end of its title ("in Notepad",
-    /// "en el bloc de notas"): never a blocked one, nor a VM's window.
+    /// "en el bloc de notas"): never a blocked one.
     fn named_window(&self, text: &str, front: &ForegroundWindow) -> Option<ForegroundWindow> {
         uia::open_windows(SCREEN_LISTED + SCREEN_WINDOWS)
             .into_iter()
-            .filter(|w| w.hwnd != front.hwnd && !self.blocked(w) && !guest::is_vm_window(w))
+            .filter(|w| w.hwnd != front.hwnd && !self.blocked(w))
             .find(|w| intent::names_window(text, &window_labels(w)))
     }
 
@@ -1196,7 +1177,7 @@ impl Assistant {
             note_private(journal, saw, w);
             off_limits(config, journal, say, local, w)
         };
-        // A cloud model is shown nothing private: of a VM's window, only what its agent vouches for.
+        // A cloud model is shown nothing private.
         let showing = |w: &ForegroundWindow| {
             let showing = self.showing(w, local);
             if local && showing != Showing::Nothing {
@@ -1213,8 +1194,7 @@ impl Assistant {
                 continue;
             }
             let minimized = w.rect.left <= -32000;
-            let vm = i > 0 && guest::is_vm_window(&w);
-            if read.len() < SCREEN_WINDOWS && !minimized && !vm {
+            if read.len() < SCREEN_WINDOWS && !minimized {
                 match screen::read(&mut w, WORDS_ELEMENTS, &blocked) {
                     Ok(s) => {
                         read.push(s);
@@ -1244,23 +1224,33 @@ impl Assistant {
         // Every monitor, with what blocked windows (and private ones, for Claude) show of
         // themselves painted black: every window that shows, dialogs and tool windows too, not
         // only those listed above.
-        let open: Vec<(uia::Rect, bool)> = uia::shown_windows()
-            .iter()
-            .flat_map(|w| painted(w.window.rect, w.covers, showing(&w.window)))
-            .collect();
-        let pngs: Vec<Vec<u8>> = capture::monitors()
-            .into_iter()
-            .filter_map(|m| {
-                capture::monitor_without(m, &open)
-                    .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
-                    .map_err(|e| info!("a monitor could not be captured: {e:#}"))
-                    .ok()
-            })
-            .collect();
+        // Without the list of windows there is no telling what to paint black: no pictures.
+        let (pngs, painted_out): (Vec<Vec<u8>>, usize) = match uia::shown_windows() {
+            Ok(shown) => {
+                let open: Vec<(uia::Rect, bool)> = shown
+                    .iter()
+                    .flat_map(|w| painted(w.window.rect, w.covers, showing(&w.window)))
+                    .collect();
+                let pngs = capture::monitors()
+                    .into_iter()
+                    .filter_map(|m| {
+                        capture::monitor_without(m, &open)
+                            .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
+                            .map_err(|e| info!("a monitor could not be captured: {e:#}"))
+                            .ok()
+                    })
+                    .collect();
+                (pngs, open.iter().filter(|(_, hidden)| *hidden).count())
+            }
+            Err(e) => {
+                info!("the windows could not be listed, so no picture is taken: {e:#}");
+                (Vec::new(), 0)
+            }
+        };
         info!(
             "{} monitor(s) captured, {} window(s) painted out",
             pngs.len(),
-            open.iter().filter(|(_, hidden)| *hidden).count()
+            painted_out
         );
         let loading = format!("{}: {request}", say.loading);
         let Some(waited) =
@@ -1576,7 +1566,6 @@ impl Assistant {
         let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
         // It may end in a window it opened and did not look at.
         if let Some(w) = agent::window_in_front() {
-            let w = self.see(w.clone()).unwrap_or(w);
             note_private(&self.journal, &self.saw_private, &w);
         }
         let private = self.saw_private.get();
@@ -1644,7 +1633,7 @@ impl Assistant {
         phase(Phase::Thinking);
         flags.paused.store(false, Ordering::Relaxed);
         self.heard = Some(said.clone());
-        let window = self.see(agent::window_in_front().unwrap_or(window))?;
+        let window = agent::window_in_front().unwrap_or(window);
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
@@ -1716,7 +1705,7 @@ impl Assistant {
         if self.config.learn && !correction {
             question.lessons = Some(&self.lessons);
         }
-        let (hwnd, process, vm) = (window.hwnd, window.app.clone(), window.vm.clone());
+        let (hwnd, process) = (window.hwnd, window.app.clone());
         // The ring of the answer just before, kept next to this one for a follow-up.
         let earlier = (fix.is_none() && conversation::follows_up(asked))
             .then(|| {
@@ -1780,7 +1769,6 @@ impl Assistant {
             lang,
             app: process.clone(),
             hwnd,
-            vm,
             private: self.saw_private.get(),
             element,
             reply: found.answer.reply.clone(),
@@ -1844,8 +1832,7 @@ impl Assistant {
                 how,
             )
         } else {
-            let Ok((name, kind, control, root)) = screen::element_at(last.vm.as_deref(), x, y)
-            else {
+            let Ok((name, kind, control, root)) = screen::element_at(x, y) else {
                 return;
             };
             if root != last.hwnd || name.trim().is_empty() || !control {
@@ -1988,50 +1975,12 @@ impl Assistant {
     }
 
     /// What a picture of the screen may show of a window, `local` being whether a model on this
-    /// PC looks at it. For a VM's window its agent says what is in front inside.
+    /// PC looks at it.
     fn showing(&self, window: &ForegroundWindow, local: bool) -> Showing {
         if self.blocked(window) || (!local && is_listed_private(&self.journal, window)) {
             return Showing::Nothing;
         }
-        if !guest::is_vm_window(window) {
-            return Showing::Whole;
-        }
-        let agent = self.vms.as_ref().map(|hub| hub.agent_in(window));
-        let inside = match agent {
-            Some(guest::AgentIn::Connected(link)) => guest::front(&link, window).ok(),
-            _ => None,
-        };
-        let inside = inside.map(|w| Inside {
-            rect: w.rect,
-            blocked: self.blocked(&w),
-            private: self.is_private(&w),
-        });
-        vm_showing(window.rect, inside, local)
-    }
-
-    /// A VM's window is read through the Wayfinder agent inside the VM (see `guest`): the window
-    /// to work on is then the VM's front window.
-    fn see(&self, window: ForegroundWindow) -> Result<ForegroundWindow> {
-        if !self.config.vm.enabled || !guest::is_vm_window(&window) {
-            return Ok(window);
-        }
-        let ui = strings::interface(&self.config.ui_language);
-        let agent = self
-            .vms
-            .as_ref()
-            .map_or(guest::AgentIn::Missing, |hub| hub.agent_in(&window));
-        match agent {
-            guest::AgentIn::Connected(link) => {
-                let inside = guest::front(&link, &window)?;
-                info!(
-                    "in the VM {}: {} at {:?}",
-                    link.computer, inside.app, inside.rect
-                );
-                Ok(inside)
-            }
-            guest::AgentIn::Missing => anyhow::bail!("{}", ui.no_guest),
-            guest::AgentIn::Unclear => anyhow::bail!("{}", ui.which_guest),
-        }
+        Showing::Whole
     }
 
     /// Starts both servers without waiting for them; checks the paths first when they are not
@@ -2486,29 +2435,7 @@ fn is_named(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Showing {
     Whole,
-    /// Only this rectangle of it.
-    Part(Rect),
     Nothing,
-}
-
-/// What the agent inside a VM says of the window in front there.
-struct Inside {
-    /// Where it shows on this PC's screen.
-    rect: Rect,
-    blocked: bool,
-    private: bool,
-}
-
-/// What a picture may show of a VM's window at `host`, whose own title says little of what the
-/// VM shows. A blocked window in front inside hides the VM from any model. A cloud model (not
-/// `local`) sees only the window the agent vouches for, not what else is on the VM's screen.
-fn vm_showing(host: Rect, inside: Option<Inside>, local: bool) -> Showing {
-    match inside {
-        Some(inside) if inside.blocked => Showing::Nothing,
-        _ if local => Showing::Whole,
-        Some(inside) if !inside.private => Showing::Part(inside.rect.within(&host)),
-        _ => Showing::Nothing,
-    }
 }
 
 /// How a window is laid on the picture of the screen, front first (see
@@ -2517,8 +2444,6 @@ fn vm_showing(host: Rect, inside: Option<Inside>, local: bool) -> Showing {
 fn painted(rect: Rect, covers: bool, showing: Showing) -> Vec<(Rect, bool)> {
     match showing {
         Showing::Nothing => vec![(rect, true)],
-        Showing::Part(part) if covers => vec![(part, false), (rect, true)],
-        Showing::Part(_) => vec![(rect, true)],
         Showing::Whole if covers => vec![(rect, false)],
         Showing::Whole => Vec::new(),
     }
@@ -2568,7 +2493,6 @@ mod tests {
                 right: 10,
                 bottom: 10,
             },
-            vm: None,
         }
     }
 
@@ -2635,9 +2559,6 @@ mod tests {
         };
         assert!(seen(&window("My Bank - Browser", "browser.exe")));
         assert!(!seen(&window("Notes", "notes.exe")));
-        let vm = window("WORK on HOST - Virtual Machine Connection", "vmconnect.exe");
-        assert!(seen(&vm));
-        assert!(!is_listed_private(&journal, &vm), "its agent may vouch");
     }
 
     #[test]
@@ -2651,41 +2572,6 @@ mod tests {
     }
 
     #[test]
-    fn a_vm_shows_a_cloud_model_only_the_window_its_agent_vouches_for() {
-        let r = |l, t, rr, b| Rect {
-            left: l,
-            top: t,
-            right: rr,
-            bottom: b,
-        };
-        let host = r(0, 0, 100, 100);
-        let inside = |blocked, private| {
-            Some(Inside {
-                rect: r(10, 10, 50, 140),
-                blocked,
-                private,
-            })
-        };
-        // No agent, or one that says the window in front is private: nothing goes to the cloud.
-        assert_eq!(vm_showing(host, None, false), Showing::Nothing);
-        assert_eq!(
-            vm_showing(host, inside(false, true), false),
-            Showing::Nothing
-        );
-        assert_eq!(
-            vm_showing(host, inside(false, false), false),
-            Showing::Part(r(10, 10, 50, 100))
-        );
-        // A model on this PC sees it all, unless what is in front is blocked.
-        assert_eq!(vm_showing(host, None, true), Showing::Whole);
-        assert_eq!(vm_showing(host, inside(false, true), true), Showing::Whole);
-        assert_eq!(
-            vm_showing(host, inside(true, false), true),
-            Showing::Nothing
-        );
-    }
-
-    #[test]
     fn a_window_that_shows_through_never_uncovers_a_hidden_one() {
         let r = Rect {
             left: 0,
@@ -2693,15 +2579,9 @@ mod tests {
             right: 10,
             bottom: 10,
         };
-        let part = Rect { right: 5, ..r };
         assert_eq!(painted(r, true, Showing::Whole), [(r, false)]);
         assert!(painted(r, false, Showing::Whole).is_empty());
         assert_eq!(painted(r, false, Showing::Nothing), [(r, true)]);
-        assert_eq!(
-            painted(r, true, Showing::Part(part)),
-            [(part, false), (r, true)]
-        );
-        assert_eq!(painted(r, false, Showing::Part(part)), [(r, true)]);
     }
 
     #[test]

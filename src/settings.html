@@ -269,7 +269,6 @@ const SECTIONS = [
   ["privacy", [
     ["config.blocked_windows", "list"],
     ["config.journal.private", "list"],
-    ["config.vm.enabled", "toggle"],
     ["journal", "heading"],
     ["config.journal.dir", "text", { mono: true }],
     ["config.journal.file", "text", { mono: true }],
@@ -346,7 +345,6 @@ const L = {
   "config.point_seconds": ["Segundos que queda el anillo", "", "Seconds the ring stays", ""],
   "config.blocked_windows": ["Ventanas que nunca lee ni toca", "Parte del título o del programa (notepad.exe), sin importar mayúsculas.", "Windows it never reads or touches", "Part of the title or of the program (notepad.exe), in any case."],
   "config.journal.private": ["Ventanas privadas", "Nunca se envían a Claude, y en el registro salen como «trabajo (detalle omitido)».", "Private windows", "Never sent to Claude, and logged as \"work (details omitted)\"."],
-  "config.vm.enabled": ["Ventanas dentro de VMs de Hyper-V", "Las lee y las usa a través del agente que corre dentro de la VM.", "Windows inside Hyper-V VMs", "Read and used through the agent running inside the VM."],
   "h:journal": ["Registro de sesiones", "", "Session log", ""],
   "config.journal.dir": ["Carpeta", "Una carpeta de tu bóveda de Obsidian, por ejemplo. Vacía: sin registro.", "Folder", "A folder of your Obsidian vault, for instance. Empty: no log."],
   "config.journal.file": ["Nombre del archivo", "{yyyy} y {mm} se vuelven el año y el mes.", "File name", "{yyyy} and {mm} become the year and month."],

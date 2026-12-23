@@ -1,18 +1,18 @@
-# Checks on every PR and on main: formatting, lints, tests and a release build on Windows,
+# Checks on every PR and on main: formatting, lints, tests and a release build on Linux,
 # and (on this repo only) a scan for secrets and personal data.
 name: CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, linux]
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       # Actions are pinned to a commit.
@@ -23,10 +23,13 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
 
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config unzip zip
+
       # Compiled dependencies kept between runs, keyed by Cargo.lock and the toolchain, so a
       # change to Wayfinder's own code does not compile them again. Only main saves the cache;
       # pull requests restore main's, so a pull request cannot change what later runs start
-      # from. The release workflow keeps no cache: a published build is compiled from scratch.
+      # from.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -41,7 +44,6 @@ jobs:
         run: cargo build --release
 
   privacy:
-    if: github.repository == 'CrisLottz/wayfinder'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

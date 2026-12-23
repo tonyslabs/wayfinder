@@ -1,7 +1,5 @@
 //! The local date and time, for the journal and the lessons.
 
-use windows::Win32::System::SystemInformation::GetLocalTime;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp {
     pub year: u16,
@@ -14,14 +12,20 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn now() -> Self {
-        let t = unsafe { GetLocalTime() };
+        // SAFETY: `localtime_r` fills the struct it is given from the time it is given.
+        let t = unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut t: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut t);
+            t
+        };
         Self {
-            year: t.wYear,
-            month: t.wMonth,
-            day: t.wDay,
-            hour: t.wHour,
-            minute: t.wMinute,
-            second: t.wSecond,
+            year: (t.tm_year + 1900) as u16,
+            month: (t.tm_mon + 1) as u16,
+            day: t.tm_mday as u16,
+            hour: t.tm_hour as u16,
+            minute: t.tm_min as u16,
+            second: t.tm_sec as u16,
         }
     }
 

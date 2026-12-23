@@ -1312,7 +1312,6 @@ mod tests {
                     right: 1,
                     bottom: 1,
                 },
-                vm: None,
             },
             total: 1,
             took_ms: 0,
@@ -1414,7 +1413,6 @@ mod tests {
                 right: 1,
                 bottom: 1,
             },
-            vm: None,
         };
         let snapshot = UiSnapshot {
             values: Vec::new(),
@@ -1449,7 +1447,6 @@ mod tests {
                     right: 800,
                     bottom: 600,
                 },
-                vm: None,
             },
             elements: vec![
                 UiElement {
@@ -1502,7 +1499,6 @@ mod tests {
                 process: "notes.exe".into(),
                 app: "notes.exe".into(),
                 rect: Rect::default(),
-                vm: None,
             },
             elements: (1..=texts.len())
                 .map(|id| UiElement {

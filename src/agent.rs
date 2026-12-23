@@ -25,15 +25,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use log::info;
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+use crate::act::{
+    self, Key, Shortcut, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
-
-use crate::act::{self, Shortcut};
 use crate::apps;
 use crate::brain::{Brain, Language, Step};
-use crate::cancel::unless_cancelled;
 use crate::config::Pace;
 use crate::intent;
 use crate::lessons::TYPED_KEYS;
@@ -597,10 +594,10 @@ fn steps_until_the_end(
             }
             Err(why) => return Ok(Ending::Stopped(why)),
         };
-        if window.vm.is_some() && keys_for_a_password(&planned, steps) {
+        if keys_for_a_password(&planned, steps) {
             return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
         }
-        if is_stuck(&planned, steps, idle, window.vm.is_some()) {
+        if is_stuck(&planned, steps, idle) {
             return Ok(Ending::Stopped(say.stuck.into()));
         }
 
@@ -641,7 +638,7 @@ fn steps_until_the_end(
         let field = match (&planned, &typed_into) {
             (_, Some(f)) => Some(f.clone()),
             (Planned::Press { shortcut, .. }, None)
-                if matches!(shortcut.key, VK_RETURN | VK_SPACE) && window.vm.is_none() =>
+                if matches!(shortcut.key, VK_RETURN | VK_SPACE) =>
             {
                 crate::uia::focused_element()
             }
@@ -650,8 +647,7 @@ fn steps_until_the_end(
         let used = key_uses(&planned, field.as_ref(), &snapshot);
         let risk = risky(&planned, field.as_ref(), focus_is_text).or_else(|| match &planned {
             Planned::Press { shortcut, .. }
-                if used.is_some()
-                    || (window.vm.is_some() && blind_space(shortcut, field.as_ref(), steps)) =>
+                if used.is_some() || blind_space(shortcut, field.as_ref(), steps) =>
             {
                 Some((None, Some(shortcut.key.0)))
             }
@@ -893,7 +889,7 @@ fn steps_until_the_end(
         }
 
         // A dialog of the same app came up: go on in it. Another app is not followed.
-        if let Some(front) = screen::front(&window)
+        if let Some(front) = screen::front()
             && front.hwnd != window.hwnd
             && front.app.eq_ignore_ascii_case(&window.app)
         {
@@ -991,29 +987,22 @@ impl View {
 /// Whether the next step only repeats the last ones without getting anywhere: "+" pressed five
 /// times moves the display each time, and a button that does nothing leaves all as it was.
 /// `idle` is how many of the last steps, in a row, changed nothing in the window.
-fn is_stuck(next: &Planned, steps: &[DoneStep], idle: usize, in_vm: bool) -> bool {
+fn is_stuck(next: &Planned, steps: &[DoneStep], idle: usize) -> bool {
     let line = next.line();
     let same = steps.iter().rev().take_while(|s| s.line == line).count();
-    if may_not_show(next, in_vm) {
+    if may_not_show(next) {
         return same + 1 >= SAME_UNSEEN_LIMIT;
     }
     same.min(idle) + 1 >= SAME_STEP_LIMIT
 }
 
 /// Whether a step may do something that cannot be read: the keys that move the caret or the
-/// selection and, inside a VM, whose texts are not known, any key.
-fn may_not_show(step: &Planned, in_vm: bool) -> bool {
-    match step {
-        Planned::Press { shortcut, .. } => {
-            in_vm
-                || matches!(
-                    shortcut.key,
-                    VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_TAB
-                )
-        }
-        Planned::Keys { .. } => in_vm,
-        _ => false,
-    }
+/// selection.
+fn may_not_show(step: &Planned) -> bool {
+    matches!(step, Planned::Press { shortcut, .. } if matches!(
+        shortcut.key,
+        VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_TAB
+    ))
 }
 
 /// Whether the user took over, or has something to say, before a step was done. The steps
@@ -1048,9 +1037,8 @@ fn another_way(e: &anyhow::Error) -> Option<String> {
         .map(|why| format!("Your last step was not done: {why}."))
 }
 
-/// Whether keys would go to a password field, by the name of the field the task last used. For a
-/// VM only: here, and in a VM with an agent of this version, the field itself is asked
-/// (`act::type_keys`).
+/// Whether keys would go to a password field, by the name of the field the task last used, besides
+/// what the field itself says (`act::type_keys`).
 fn keys_for_a_password(planned: &Planned, steps: &[DoneStep]) -> bool {
     matches!(planned, Planned::Keys { .. })
         && steps
@@ -1082,7 +1070,7 @@ fn texts(snapshot: &UiSnapshot) -> Vec<SeenText> {
 
 /// Why a step would lose text the model has not seen, if it would: "type" replaces all that a
 /// field holds, so that has to be what the model was shown (`seen`), whole. A field may hold
-/// more than fits in the prompt, may not say what it holds (inside a VM), or may have been
+/// more than fits in the prompt, may not say what it holds , or may have been
 /// filled since the step was planned (a note opened by the step before). An old search is no
 /// loss.
 fn loses_text(planned: &Planned, snapshot: &UiSnapshot, seen: &[SeenText]) -> Option<String> {
@@ -1752,7 +1740,7 @@ fn is_title_bar_control(e: &UiElement, window_top: i32) -> bool {
             .any(|w| TITLE_BAR.contains(&w))
 }
 
-/// Whether Space would use a control nobody knows: inside a VM the focus is not known, and a key
+/// Whether Space would use a control nobody knows: the focus is not known, and a key
 /// pressed just before (Tab, an arrow) may have left it on any button.
 fn blind_space(shortcut: &Shortcut, typed_into: Option<&UiElement>, steps: &[DoneStep]) -> bool {
     shortcut.key == VK_SPACE
@@ -1817,13 +1805,14 @@ fn send_question(say: &Strings, what: &str, message: Option<&str>) -> String {
 /// sends a mail), Delete, Alt+F4 and Ctrl+F4, Alt+S (sends in some mail apps), and Ctrl+W, Ctrl+Q,
 /// Ctrl+D (close a tab, quit, delete a file in File Explorer).
 pub fn is_risky_shortcut(shortcut: &Shortcut) -> bool {
-    let letter = |c: u8| shortcut.key == VIRTUAL_KEY(c as u16);
+    let letter = |c: u8| shortcut.key == Key(u16::from(c));
     let (ctrl, alt) = (shortcut.has(VK_CONTROL), shortcut.has(VK_MENU));
     shortcut.key == VK_RETURN
         || shortcut.key == VK_DELETE
-        || ((alt || ctrl) && shortcut.key == VIRTUAL_KEY(0x73))
+        || ((alt || ctrl) && shortcut.key == Key(0x73))
         || (alt && letter(b'S'))
-        || (ctrl && (letter(b'W') || letter(b'Q') || letter(b'D')))
+        // In a terminal Ctrl+J, Ctrl+M and Ctrl+O run the line, as Enter does.
+        || (ctrl && b"WQDJMO".iter().any(|&c| letter(c)))
 }
 
 /// The control a key uses in place of a click, when that is a risky one: Space the one with the
@@ -1883,10 +1872,6 @@ fn open_app(
     blocked: Blocked,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
-    if let Some(vm) = &from.vm {
-        let new = asks_for_a_new_one(request);
-        return open_in_vm(app, new, from, vm, flags, blocked, say);
-    }
     // Settings opens on the page asked for ("configuración de Bluetooth"): no clicking there.
     let page = apps::is_settings(app)
         .then(|| apps::settings_page(app).or_else(|| apps::settings_page(request)))
@@ -1958,76 +1943,6 @@ fn open_app(
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(say.app_not_front.replace("{app}", &found.name))
-}
-
-/// Opens an app inside the VM `from` is in, by its Start-menu name there, and waits for the VM's
-/// front window to be the app's. One that is open already is used as it is, unless `new` asks
-/// for another window.
-fn open_in_vm(
-    app: &str,
-    new: bool,
-    from: &ForegroundWindow,
-    vm: &crate::guest::Vm,
-    flags: &Flags,
-    blocked: Blocked,
-    say: &Strings,
-) -> Result<ForegroundWindow, String> {
-    let page = apps::is_settings(app) && apps::settings_page(app).is_some();
-    if !new && !page && shows_app(app, from) {
-        info!("the app is already in front in the VM");
-        return Ok(from.clone());
-    }
-    // It takes seconds in the VM: Esc does not wait for it.
-    let (link, wanted) = (vm.clone(), app.to_string());
-    let opened = unless_cancelled(&flags.cancel, move || {
-        crate::guest::open(&link, &wanted, new)
-    });
-    let name = match opened {
-        Ok(name) => name,
-        // The next step sees it and ends the run.
-        Err(_) if flags.cancel.load(Ordering::Relaxed) => return Ok(from.clone()),
-        Err(e) => return Err(format!("{e:#}")),
-    };
-    info!("opened \"{name}\" in the VM");
-    let since = Instant::now();
-    while since.elapsed() < APP_START {
-        if flags.cancel.load(Ordering::Relaxed) {
-            return Ok(from.clone());
-        }
-        // The window the task was in, when it is the app's: the agent brought that one forward.
-        // With a new one asked for, it only counts once none has come.
-        let late = since.elapsed() > NEW_WINDOW_WAIT;
-        if let Ok(front) = crate::guest::front_now(vm)
-            && (front.hwnd != from.hwnd || ((!new || late) && shows_app(&name, &front)))
-        {
-            return match blocked(&front) {
-                Some(why) => Err(why),
-                None => Ok(front),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Err(say.app_not_front.replace("{app}", &name))
-}
-
-/// How long another window of an app has to come forward in a VM, after its agent opened it.
-const NEW_WINDOW_WAIT: Duration = Duration::from_secs(3);
-
-/// Whether a window is one of the app called `name` in the Start menu or by people
-/// (`is_window_of`, and the apps every Windows has by their program). The desktop and the taskbar
-/// are File Explorer's program too, and none of its windows.
-fn shows_app(name: &str, window: &ForegroundWindow) -> bool {
-    let desktop = window.app.eq_ignore_ascii_case("explorer.exe")
-        && matches!(window.title.as_str(), "" | "Program Manager");
-    !desktop && (is_window_of(name, window) || apps::runs_as(name, &window.app))
-}
-
-/// The frontmost window of an app among those `open`.
-pub(crate) fn open_window_of<'a>(
-    name: &str,
-    open: &'a [ForegroundWindow],
-) -> Option<&'a ForegroundWindow> {
-    open.iter().find(|w| shows_app(name, w))
 }
 
 /// Whether a request only asks to get to the place just reached ("abre Spotify", "ve a la
@@ -2223,15 +2138,12 @@ fn scroll_part(name: &str) -> Option<bool> {
     }
 }
 
-/// The other windows a task may switch to, front first: none from a window inside a VM, never a
-/// VM's window, and none that `blocked` keeps out (blocked windows, and private ones for Claude).
+/// The other windows a task may switch to, front first: none that `blocked` keeps out (blocked
+/// windows, and private ones for Claude).
 fn other_windows(window: &ForegroundWindow, blocked: Blocked) -> Vec<ForegroundWindow> {
-    if window.vm.is_some() {
-        return Vec::new();
-    }
     crate::uia::open_windows(OTHER_WINDOWS * 2)
         .into_iter()
-        .filter(|w| w.hwnd != window.hwnd && !crate::guest::is_vm_window(w) && blocked(w).is_none())
+        .filter(|w| w.hwnd != window.hwnd && blocked(w).is_none())
         .take(OTHER_WINDOWS)
         .collect()
 }
@@ -2726,7 +2638,6 @@ mod tests {
             process: app.into(),
             app: app.into(),
             rect: Rect::default(),
-            vm: None,
         }
     }
 
@@ -2855,26 +2766,6 @@ mod tests {
         assert!(!is_window_of(
             "Notepad",
             &window("notepad tips - Word", "WINWORD.EXE")
-        ));
-    }
-
-    #[test]
-    fn an_app_open_in_a_vm_is_found_by_its_name_or_its_program() {
-        let open = [
-            window("Informe - Word", "WINWORD.EXE"),
-            window("Sin título", "Notepad.exe"),
-            window("Configuración", "SystemSettings.exe"),
-            window("Notes - Notepad", "Notepad.exe"),
-        ];
-        let title = |name: &str| open_window_of(name, &open).map(|w| w.title.as_str());
-        assert_eq!(title("bloc de notas"), Some("Sin título"));
-        assert_eq!(title("Settings"), Some("Configuración"));
-        assert_eq!(title("Word"), Some("Informe - Word"));
-        assert_eq!(title("Spotify"), None);
-        assert!(shows_app("explorador", &window("Fotos", "explorer.exe")));
-        assert!(!shows_app(
-            "explorador",
-            &window("Program Manager", "explorer.exe")
         ));
     }
 
@@ -3260,7 +3151,6 @@ mod tests {
             process: app.into(),
             app: app.into(),
             rect: Rect::default(),
-            vm: None,
         }
     }
 
@@ -3509,7 +3399,7 @@ mod tests {
         let seen = texts(&snapshot);
         let why = loses_text(&note, &snapshot, &seen).unwrap();
         assert!(why.contains("\"add\""), "{why}");
-        // Inside a VM no text is known: only an old search may go.
+        // No text is known: only an old search may go.
         snapshot.values.clear();
         snapshot.unread = vec![1, 2, 3];
         assert!(loses_text(&note, &snapshot, &[]).is_some());
@@ -3532,7 +3422,7 @@ mod tests {
         assert_eq!(with_added(&snapshot, 1, ", wait"), "On my way, wait");
         snapshot.values.clear();
         assert_eq!(with_added(&snapshot, 1, "Hello"), "Hello");
-        // In a VM a draft may be there: what is said must not pass for all of it.
+        // A draft may be there: what is said must not pass for all of it.
         snapshot.unread.push(1);
         assert_eq!(with_added(&snapshot, 1, "Hello"), "… Hello");
     }
@@ -3759,7 +3649,7 @@ mod tests {
         (send.rect.top, send.rect.bottom) = (200, 220);
         snapshot.elements.push(send);
         assert_eq!(used("alt+s", None, &snapshot).as_deref(), Some("Send"));
-        // Inside a VM the focus is not known: after a key, Space waits.
+        // The focus is not known: after a key, Space waits.
         let Planned::Press { shortcut, .. } = press("space") else {
             panic!("a key")
         };
@@ -3785,27 +3675,22 @@ mod tests {
         let plus = || plan_of("click", Some("Plus"), "");
         let done = |n: usize| (0..n).map(|_| plus().into_done(false)).collect::<Vec<_>>();
         // The display changed each time: five times are five times.
-        assert!(!is_stuck(&plus(), &done(5), 0, false));
+        assert!(!is_stuck(&plus(), &done(5), 0));
         // Nothing changed: the fourth is one too many.
-        assert!(!is_stuck(&plus(), &done(2), 2, false));
-        assert!(is_stuck(&plus(), &done(3), 3, false));
+        assert!(!is_stuck(&plus(), &done(2), 2));
+        assert!(is_stuck(&plus(), &done(3), 3));
         // It worked at first, and then stopped working.
-        assert!(!is_stuck(&plus(), &done(5), 2, false));
-        assert!(is_stuck(&plus(), &done(6), 3, false));
+        assert!(!is_stuck(&plus(), &done(5), 2));
+        assert!(is_stuck(&plus(), &done(6), 3));
         // Another step in between starts the count again.
         let mut mixed = done(3);
         mixed.push(plan_of("press", None, "Tab").into_done(false));
-        assert!(!is_stuck(&plus(), &mixed, 4, false));
+        assert!(!is_stuck(&plus(), &mixed, 4));
         // Where the selection is cannot be read: Down gets further, and still has an end.
         let down = || plan_of("press", None, "Down");
         let downs = |n: usize| (0..n).map(|_| down().into_done(false)).collect::<Vec<_>>();
-        assert!(!is_stuck(&down(), &downs(6), 6, false));
-        assert!(is_stuck(&down(), &downs(11), 11, false));
-        // Inside a VM no text is known, so neither is what a key did to it.
-        let back = || plan_of("press", None, "Backspace");
-        let backs: Vec<DoneStep> = (0..5).map(|_| back().into_done(false)).collect();
-        assert!(is_stuck(&back(), &backs, 5, false));
-        assert!(!is_stuck(&back(), &backs, 5, true));
+        assert!(!is_stuck(&down(), &downs(6), 6));
+        assert!(is_stuck(&down(), &downs(11), 11));
     }
 
     #[test]

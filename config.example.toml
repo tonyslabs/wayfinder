@@ -70,7 +70,7 @@ extra_args = []
 # mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 #
 # A Claude model through the Anthropic API instead of a local file: paid by use (about US$0.0005
-# a question with Claude Haiku 5.5), and windows in `private`, or a VM's without its agent, are
+# a question with Claude Haiku 5.5), and windows in `private` are
 # never sent to it (the first local model above answers those). Save your API key with
 # `wayfinder-cli cloud key`.
 # [[models]]
@@ -108,13 +108,6 @@ extra_args = []
 enabled = false
 words = ["wayfinder"]
 
-# Hyper-V VMs. A VM's window shows a picture of its screen, with no controls Wayfinder can read; with
-# this on and wayfinder-guest.exe running inside the VM, Wayfinder reads and uses the VM's windows
-# through it (over a Hyper-V socket, not the network). Once, as administrator, on this PC:
-# wayfinder-cli vm register. See the README.
-[vm]
-enabled = false
-
 # Music by voice ("skip that song", "pausa la música", "set volume to 30%"): done at once through
 # Windows' media controls. "Play music" opens this player when nothing is there to play.
 [media]
@@ -148,7 +141,6 @@ dir = ""
 file = "wayfinder_{yyyy}_{mm}.md"
 header = "# Wayfinder {yyyy}-{mm}\n"
 # Windows logged only as "work (details omitted)": substrings of the title or process name. They are
-# never shown to a cloud model, nor is anything about them said by an online voice. A VM's window
-# without its agent is always one of them.
+# never shown to a cloud model, nor is anything about them said by an online voice.
 private = []
 idle_minutes = 10

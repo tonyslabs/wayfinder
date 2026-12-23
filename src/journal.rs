@@ -1,6 +1,6 @@
 //! What Wayfinder did, for the user to look back on.
 //!
-//! Every request is appended to a local file, `%LOCALAPPDATA%\wayfinder\journal\YYYY-MM.jsonl`.
+//! Every request is appended to a local file, `~/.local/share/wayfinder/journal/YYYY-MM.jsonl`.
 //! When `[journal] dir` is set (an Obsidian vault folder, for instance), a short digest of each
 //! session (a burst of requests) is added to a monthly Markdown note once Wayfinder has been
 //! idle for `idle_minutes`: one line per request, plus what it learned.
@@ -422,20 +422,17 @@ mod tests {
     }
 
     #[test]
-    fn a_note_another_program_holds_is_left_alone_and_written_later() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn a_note_that_cannot_be_read_is_left_alone_and_written_later() {
+        use std::os::unix::fs::PermissionsExt;
         let (mut journal, note) = journal_in("journal-held");
         std::fs::write(&note, "# Mine\n").unwrap();
         journal.learned("the first".into());
-        let held = std::fs::File::options()
-            .read(true)
-            .share_mode(0)
-            .open(&note)
-            .unwrap();
+        let allow = |mode| std::fs::set_permissions(&note, std::fs::Permissions::from_mode(mode));
+        allow(0o000).unwrap();
         assert!(journal.digest(&EN).is_err());
         // Tried again after the next idle time, not at once.
         assert!(!journal.digest_if_idle(&EN).unwrap());
-        drop(held);
+        allow(0o644).unwrap();
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "# Mine\n");
         assert!(journal.digest(&EN).unwrap());
         let text = std::fs::read_to_string(&note).unwrap();
