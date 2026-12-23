@@ -696,10 +696,20 @@ fn steps_until_the_end(
             return Ok(Ending::Stopped(say.bad_address.into()));
         }
         // Not read, or an address the user did not say: theirs to press.
+        let held = enter
+            .then(|| {
+                enter_held(
+                    &planned,
+                    typed_into.as_ref(),
+                    value.is_some(),
+                    goes_to.as_ref(),
+                    |f| has_the_keyboard(f, &window, blocked),
+                )
+            })
+            .flatten();
         let searched = typed_into
             .clone()
-            .filter(|_| enter && value.is_some() && goes_to.is_none())
-            .filter(|f| has_the_keyboard(f, &window, blocked))
+            .filter(|_| enter && held.is_none())
             .zip(value.clone());
         let judged = if enter {
             searched.as_ref().map(|(f, _)| f)
@@ -717,6 +727,13 @@ fn steps_until_the_end(
         // Pasting what was never seen is left to the user, unless they asked for it.
         let risk = risk.or_else(|| pastes(&planned).filter(|_| !asks_to_paste(task.request)));
         let send = is_send(&planned) || used.is_some_and(|e| sends(what_it_does(e)));
+        if enter && risk.is_some() {
+            // The reason only: nothing of what the window shows.
+            info!(
+                "Enter is left to the user: {}",
+                held.unwrap_or("it would use a control")
+            );
+        }
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
@@ -1230,7 +1247,7 @@ fn loses_text(planned: &Planned, snapshot: &UiSnapshot, seen: &[SeenText]) -> Op
     };
     if action != "type"
         || !matches!(element.kind, "edit" | "document")
-        || is_search_field(element.kind, &element.name)
+        || is_search_field(element.kind, element.whole_name())
     {
         return None;
     }
@@ -1730,8 +1747,8 @@ fn risky(
                 && typed_into.is_some_and(|f| {
                     // A combo box that does not say it searches may be a plain drop-down, where
                     // Enter presses the dialog's default button.
-                    is_search_field(f.kind, &f.name)
-                        && (f.kind != "combobox" || is_search_field("edit", &f.name))
+                    is_search_field(f.kind, f.whole_name())
+                        && (f.kind != "combobox" || is_search_field("edit", f.whole_name()))
                 }) =>
         {
             None
@@ -2697,19 +2714,48 @@ fn adopts(the_one: bool, front: isize, before: &[isize]) -> bool {
     the_one || !before.contains(&front)
 }
 
+/// Why an Enter does not run a search on its own, if it does not: said in the log, with nothing
+/// of what the window shows. The keyboard is asked for last, and only if all else allows it.
+fn enter_held(
+    planned: &Planned,
+    typed_into: Option<&UiElement>,
+    readable: bool,
+    goes_to: Option<&Address>,
+    has_keyboard: impl FnOnce(&UiElement) -> bool,
+) -> Option<&'static str> {
+    let Some(field) = typed_into else {
+        return Some("no field was typed into just before");
+    };
+    if !readable {
+        Some("the field cannot be read")
+    } else if goes_to.is_some() {
+        Some("it holds an address the user did not say")
+    } else if risky(planned, Some(field), &|| false).is_some() {
+        Some("it is not Enter alone in a search box")
+    } else if !has_keyboard(field) {
+        Some("the field lost the keyboard")
+    } else {
+        None
+    }
+}
+
 /// Whether the control with the keyboard is `field`.
 fn has_the_keyboard(field: &UiElement, window: &ForegroundWindow, blocked: Blocked) -> bool {
     crate::uia::focused_element(window, &|w| blocked(w).is_some())
         .is_some_and(|now| same_field(field, &now))
 }
 
-/// The same field: its kind, its name and its place.
+/// The same field: its kind, its name and its place. It may grow or shift sideways as it is
+/// typed into (a browser's address bar does, as its suggestions open), so across only each one's
+/// center has to be inside the other; up and down it stays put.
 fn same_field(was: &UiElement, now: &UiElement) -> bool {
-    let (a, b) = (was.rect.center(), now.rect.center());
+    let inside = |r: Rect, other: Rect| (other.left..other.right).contains(&r.center().0);
     was.kind == now.kind
         && (was.name == now.name || was.whole_name() == now.whole_name())
-        && (a.0 - b.0).abs() <= 4
-        && (a.1 - b.1).abs() <= 4
+        && inside(was.rect, now.rect)
+        && inside(now.rect, was.rect)
+        && (was.rect.top - now.rect.top).abs() <= 4
+        && (was.rect.bottom - now.rect.bottom).abs() <= 4
 }
 
 /// What a step writes.
@@ -4145,6 +4191,47 @@ mod tests {
         moved.rect.top += 100;
         moved.rect.bottom += 100;
         assert!(!same_field(&was, &moved));
+        let mut beside = element(0, "edit", "Search");
+        beside.rect.left += 10;
+        beside.rect.right += 10;
+        assert!(!same_field(&was, &beside));
+    }
+
+    /// Brave's address bar, as read before and after typing in it.
+    #[test]
+    fn a_field_that_widens_as_it_is_typed_into_is_the_same_one() {
+        let name = "Barra de direcciones y de búsqueda";
+        let at = |left, right| {
+            let mut field = element(0, "edit", name);
+            field.rect = Rect {
+                left,
+                top: 52,
+                right,
+                bottom: 80,
+            };
+            field
+        };
+        assert!(same_field(&at(220, 1051), &at(233, 1080)));
+    }
+
+    #[test]
+    fn why_an_enter_is_left_to_the_user_is_said() {
+        let enter = plan(&step("press", None, "Enter"), &[], &[]).unwrap();
+        let search = element(0, "edit", "Search");
+        let plain = element(0, "edit", "Subject");
+        let held =
+            |field, readable, goes_to, kept| enter_held(&enter, field, readable, goes_to, |_| kept);
+        let away = Address::Unasked("example.com".into());
+        assert_eq!(held(Some(&search), true, None, true), None);
+        for (why, expected) in [
+            (held(None, true, None, true), "no field was typed into"),
+            (held(Some(&search), false, None, true), "cannot be read"),
+            (held(Some(&search), true, Some(&away), true), "an address"),
+            (held(Some(&plain), true, None, true), "search box"),
+            (held(Some(&search), true, None, false), "lost the keyboard"),
+        ] {
+            assert!(why.is_some_and(|w| w.contains(expected)), "{why:?}");
+        }
     }
 
     #[test]

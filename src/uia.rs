@@ -664,15 +664,18 @@ pub fn focused_element(
     blocked: &dyn Fn(&ForegroundWindow) -> bool,
 ) -> Option<UiElement> {
     let node = focused_in(window, blocked)?;
-    let name = if node.name.trim().is_empty() {
+    let raw = if node.name.trim().is_empty() {
         node.kind_label
     } else {
         node.name
     };
+    // Written as the lists write it, so it can be told from the same control in one: Chromium
+    // ends the address bar's name with a blank here.
+    let name = shorten(&raw, NAME_CHARS);
     Some(UiElement {
         id: 0,
+        full_name: (name != raw).then_some(raw),
         name,
-        full_name: None,
         kind: kind_name(node.control_type),
         rect: node.rect,
     })
