@@ -375,6 +375,65 @@ impl X {
         }
     }
 
+    fn window_at(&self, x: i32, y: i32) -> Option<isize> {
+        self.on_screen()
+            .ok()?
+            .into_iter()
+            .find(|w| {
+                let r = w.window.rect;
+                x >= r.left
+                    && x < r.right
+                    && y >= r.top
+                    && y < r.bottom
+                    && self.takes_clicks(w.frame, x, y)
+            })
+            .map(|w| w.window.hwnd)
+    }
+
+    /// Whether a click at a point of the screen lands on this window: a bar or a widget may span
+    /// the whole screen and take clicks in a corner of it only.
+    fn takes_clicks(&self, window: u32, x: i32, y: i32) -> bool {
+        if !self.has_shape {
+            return true;
+        }
+        // What cannot be asked is taken to cover.
+        let asked = || -> Option<bool> {
+            let at = self
+                .conn
+                .translate_coordinates(
+                    self.root,
+                    window,
+                    i16::try_from(x).ok()?,
+                    i16::try_from(y).ok()?,
+                )
+                .ok()?
+                .reply()
+                .ok()?;
+            let (px, py) = (i32::from(at.dst_x), i32::from(at.dst_y));
+            // A click needs both: what the window shows and where it takes input.
+            for kind in [shape::SK::BOUNDING, shape::SK::INPUT] {
+                let shape = self
+                    .conn
+                    .shape_get_rectangles(window, kind)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                let inside = shape.rectangles.iter().any(|r| {
+                    let (left, top) = (i32::from(r.x), i32::from(r.y));
+                    px >= left
+                        && px < left + i32::from(r.width)
+                        && py >= top
+                        && py < top + i32::from(r.height)
+                });
+                if !inside {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        };
+        asked().unwrap_or(true)
+    }
+
     fn switchable(&self, client: u32, override_redirect: bool, listed: &[u32]) -> bool {
         if override_redirect {
             return false;
@@ -700,16 +759,9 @@ pub fn process_of(window: isize) -> Option<u32> {
     server().ok()?.pid(id(window).ok()?)
 }
 
-/// The top-level window at a point of the screen.
+/// The top-level window that gets a click at a point of the screen.
 pub fn window_at(x: i32, y: i32) -> Option<isize> {
-    on_screen()
-        .ok()?
-        .into_iter()
-        .find(|w| {
-            let r = w.window.rect;
-            !w.surface.see_through && x >= r.left && x < r.right && y >= r.top && y < r.bottom
-        })
-        .map(|w| w.window.hwnd)
+    server().ok()?.window_at(x, y)
 }
 
 /// Fails for a window that stopped answering: its process is stopped, or its accessibility bus
@@ -814,6 +866,75 @@ mod tests {
             x.conn.map_window(id).unwrap();
         }
         id
+    }
+
+    #[test]
+    fn a_window_covers_only_where_it_takes_clicks() {
+        let Some(server) = Server::plain() else {
+            return;
+        };
+        let x = server.x();
+        if !x.has_shape {
+            return;
+        }
+        let app = window(&x, WindowClass::INPUT_OUTPUT, false, 0, true);
+        // A widget over all of the app that takes clicks in one corner of it.
+        let widget = window(&x, WindowClass::INPUT_OUTPUT, true, 20, true);
+        let corner = x11rb::protocol::xproto::Rectangle {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        x.conn
+            .shape_rectangles(
+                shape::SO::SET,
+                shape::SK::INPUT,
+                x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+                widget,
+                0,
+                0,
+                &[corner],
+            )
+            .unwrap();
+        x.conn.get_input_focus().unwrap().reply().unwrap();
+
+        assert_eq!(x.window_at(25, 25), Some(widget as isize));
+        assert_eq!(x.window_at(50, 50), Some(app as isize));
+        assert_eq!(x.window_at(5, 5), Some(app as isize));
+
+        // One cut down to a dot shows nothing elsewhere, whatever it would take there.
+        let dot = window(&x, WindowClass::INPUT_OUTPUT, true, 40, true);
+        x.conn
+            .shape_rectangles(
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+                dot,
+                0,
+                0,
+                &[x11rb::protocol::xproto::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }],
+            )
+            .unwrap();
+        x.conn.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(x.window_at(60, 60), Some(app as isize));
+
+        // A window manager's frame: its title bar is the window's too, though not the client's.
+        let frame = window(&x, WindowClass::INPUT_OUTPUT, false, 200, true);
+        let client = window(&x, WindowClass::INPUT_OUTPUT, false, 0, false);
+        x.conn.reparent_window(client, frame, 0, 20).unwrap();
+        let wm_state = x.atoms.WM_STATE;
+        x.conn
+            .change_property32(PropMode::REPLACE, client, wm_state, wm_state, &[1, 0])
+            .unwrap();
+        x.conn.map_window(client).unwrap();
+        x.conn.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(x.window_at(210, 205), Some(client as isize));
     }
 
     fn set_text(x: &X, window: u32, atom: AtomEnum, text: &str) {

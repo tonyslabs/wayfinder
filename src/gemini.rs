@@ -325,7 +325,13 @@ impl Gemini {
                     {
                         self.no_minimal.store(true, Ordering::Relaxed);
                     } else if refusal.status == 400 && said.contains("schema") && !no_schema {
-                        info!("{model} did not take the schema: it is told in words");
+                        // Only the kind of refusal: its words can quote names on the screen.
+                        let why = if said.contains("too many states") {
+                            "too complex"
+                        } else {
+                            "another reason"
+                        };
+                        info!("{model} did not take the schema ({why}): it is told in words");
                         self.no_schema.store(true, Ordering::Relaxed);
                     } else {
                         return Err(error_of(model, &refusal));
