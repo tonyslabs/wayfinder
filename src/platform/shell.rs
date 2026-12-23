@@ -120,7 +120,8 @@ impl Tray {
         0
     }
 
-    /// A global hotkey: modifiers and key as `config::parse_hotkey` gives them.
+    /// A global hotkey: modifiers and key as `config::parse_hotkey` gives them. The grabbing is
+    /// done (`hotkey::Hotkeys`); it joins the tray in phase 5.
     pub fn hotkey(&self, _id: i32, _modifiers: u32, _key: u32) -> Result<()> {
         not_yet("global hotkeys")
     }

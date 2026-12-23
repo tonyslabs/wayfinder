@@ -1,58 +1,51 @@
 //! Screenshots of one window, scaled down and encoded as PNG for the model.
 //!
 //! The picture is of the window's own content, even when another window covers part of it: what
-//! is on top (a password manager, a chat) never reaches the model. Copying the screen instead is
-//! the fallback for the rare window that paints nothing, only while that window is in front, and
-//! with what other windows cover of it painted black.
-//! Wayfinder's own overlay never shows up in either.
+//! is on top (a password manager, a chat) never reaches the model. Without a compositor there is
+//! no such picture, and none is taken: the screen is not copied in its place.
+//! Wayfinder's own overlay never shows up in any.
 
 use crate::platform::capture as screen;
 use crate::uia::{self, ForegroundWindow, Rect, Shown};
 use anyhow::{Result, bail};
 
+/// How many times a picture is tried while the windows keep changing.
+const ATTEMPTS: u32 = 3;
+
 /// Captures what `window` shows inside its visible frame, as the window paints it.
 pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
     // The window paints itself, so one that does not answer would never be done.
     uia::check_responding(window.hwnd)?;
-    let painted = screen::window(window.hwnd, window.rect);
-    match painted {
-        Ok(image) if !image.is_black() => Ok(image),
-        other => {
-            if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
-                bail!(
-                    "\"{}\" did not paint itself for the screenshot; bring it to the front and try again",
-                    window.title
-                );
-            }
-            if let Err(e) = other {
-                log::warn!("the window did not paint itself ({e:#}); copying the screen");
-            }
-            let covering = covering(window.hwnd, &uia::shown_windows()?, &|w| {
-                uia::dialog_owners(w).iter().any(|o| o.hwnd == window.hwnd)
-            });
-            let image = monitor_without(window.rect, &covering)?;
-            if !covering.is_empty() && image.is_black() {
-                bail!("other windows cover the window, which does not paint itself");
-            }
-            Ok(image)
-        }
+    let image = retried(
+        window.rect,
+        &mut |rect| screen::window(window.hwnd, rect),
+        &|| uia::window_rect(window.hwnd),
+    )?;
+    if image.is_black() {
+        bail!(
+            "\"{}\" did not paint itself for the screenshot",
+            window.title
+        );
     }
+    Ok(image)
 }
 
-/// What to paint black in a copy of the screen meant to show only `target`: every window above
-/// it in `shown` (front first), except its own dialogs and menus (`owned`) and the overlays that
-/// everything shows through, which would black out the whole of it.
-fn covering(
-    target: isize,
-    shown: &[Shown],
-    owned: &dyn Fn(&ForegroundWindow) -> bool,
-) -> Vec<(Rect, bool)> {
-    shown
-        .iter()
-        .take_while(|w| w.window.hwnd != target)
-        .filter(|w| !w.see_through && !owned(&w.window))
-        .map(|w| (w.window.rect, true))
-        .collect()
+/// `take` of the window's rectangle, again with the new one while it moves or changes size.
+fn retried(
+    mut rect: Rect,
+    take: &mut dyn FnMut(Rect) -> Result<Image>,
+    now: &dyn Fn() -> Option<Rect>,
+) -> Result<Image> {
+    for _ in 1..ATTEMPTS {
+        match take(rect) {
+            Ok(image) => return Ok(image),
+            Err(e) => match now() {
+                Some(moved) if moved != rect => rect = moved,
+                _ => return Err(e),
+            },
+        }
+    }
+    take(rect)
 }
 
 /// An RGB image, 3 bytes per pixel, rows top to bottom.
@@ -70,63 +63,85 @@ pub fn monitors() -> Vec<Rect> {
     found
 }
 
-/// What one monitor (or any part of the screen) shows, with what `hidden` windows show of
-/// themselves painted black. `windows` are the windows on screen front first, each with whether
-/// it is to be hidden: a hidden window covered by another one hides nothing of it.
-pub fn monitor_without(monitor: Rect, windows: &[(Rect, bool)]) -> Result<Image> {
-    let mut image = capture(monitor)?;
-    let mask = hidden_pixels(monitor, windows);
+/// The windows on screen front first, and of each of them that counts whether it is to be hidden.
+pub type Look = (Vec<Shown>, Vec<(Rect, bool)>);
+
+/// What one monitor (or any part of the screen) shows, with what `hidden` windows cover of it
+/// painted black, whole: the window in front of one may be seen through. `look` lists the windows
+/// and says which are hidden; when they are no longer those as the picture is taken, both are
+/// done again, and there is no picture if they keep changing.
+pub fn monitor_without(monitor: Rect, look: &mut dyn FnMut() -> Result<Look>) -> Result<Image> {
+    if monitor.is_empty() {
+        bail!("nothing to capture: the rectangle is empty");
+    }
+    monitor_from(monitor, look, &mut || {
+        let shot = screen::screen_listed(monitor)?;
+        let windows = shot
+            .windows
+            .into_iter()
+            .map(|w| w.window)
+            .filter(|w| !w.rect.is_empty())
+            .collect();
+        Ok((shot.image, windows))
+    })
+}
+
+fn monitor_from(
+    monitor: Rect,
+    look: &mut dyn FnMut() -> Result<Look>,
+    take: &mut dyn FnMut() -> Result<(Image, Vec<ForegroundWindow>)>,
+) -> Result<Image> {
+    for _ in 0..ATTEMPTS {
+        let (listed, windows) = look()?;
+        let (image, now) = take()?;
+        if unchanged(&listed, &now) {
+            return paint_out(image, monitor, &windows);
+        }
+    }
+    bail!("the windows kept changing while the picture was taken")
+}
+
+/// Whether the windows are the ones listed: the same, in the same order, place and title.
+fn unchanged(listed: &[Shown], now: &[ForegroundWindow]) -> bool {
+    listed.len() == now.len()
+        && listed.iter().zip(now).all(|(a, b)| {
+            let a = &a.window;
+            a.hwnd == b.hwnd
+                && a.rect == b.rect
+                && a.title == b.title
+                && a.process == b.process
+                && a.aliases == b.aliases
+        })
+}
+
+fn paint_out(mut image: Image, monitor: Rect, windows: &[(Rect, bool)]) -> Result<Image> {
     // A picture of another size would be painted out in the wrong places.
-    if image.rgb.len() != mask.len() * 3
-        || (image.width as i32, image.height as i32) != (monitor.width(), monitor.height())
+    if (image.width as i32, image.height as i32) != (monitor.width(), monitor.height())
+        || image.rgb.len() != image.width as usize * image.height as usize * 3
     {
         bail!("the screen was copied at another size than asked");
     }
-    for (i, hidden) in mask.iter().enumerate() {
-        if *hidden {
-            image.rgb[i * 3..i * 3 + 3].fill(0);
+    for (rect, _) in windows.iter().filter(|(_, hidden)| *hidden) {
+        let part = rect.within(&monitor);
+        if part.is_empty() {
+            continue;
+        }
+        for y in part.top..part.bottom {
+            let row = (y - monitor.top) as usize * image.width as usize;
+            let from = (row + (part.left - monitor.left) as usize) * 3;
+            image.rgb[from..from + part.width() as usize * 3].fill(0);
         }
     }
     Ok(image)
 }
 
-/// Which pixels of `monitor` show a hidden window: the windows are laid from the back to the
-/// front, so the one on top owns each pixel.
-fn hidden_pixels(monitor: Rect, windows: &[(Rect, bool)]) -> Vec<bool> {
-    let (w, h) = (
-        monitor.width().max(0) as usize,
-        monitor.height().max(0) as usize,
-    );
-    let mut mask = vec![false; w * h];
-    for (rect, hidden) in windows.iter().rev() {
-        let left = rect.left.max(monitor.left);
-        let right = rect.right.min(monitor.right);
-        let top = rect.top.max(monitor.top);
-        let bottom = rect.bottom.min(monitor.bottom);
-        if left >= right || top >= bottom {
-            continue;
-        }
-        for y in top..bottom {
-            let row = (y - monitor.top) as usize * w;
-            mask[row + (left - monitor.left) as usize..row + (right - monitor.left) as usize]
-                .fill(*hidden);
-        }
-    }
-    mask
-}
-
-/// What the screen shows in `rect` (physical pixels): whatever is on top there, except
-/// Wayfinder's own overlay, whose windows are excluded from capture.
-pub fn screen_area(rect: Rect) -> Result<Image> {
-    capture(rect)
-}
-
-/// Copies a rectangle of the screen, in physical pixels: whatever is on top there.
-fn capture(rect: Rect) -> Result<Image> {
+/// What is behind Wayfinder's overlay in `rect` (physical pixels), for the caption's glass. Only
+/// to be drawn: nothing is painted out of it, so it never goes to a model.
+pub fn backdrop(rect: Rect) -> Result<Image> {
     if rect.is_empty() {
         bail!("nothing to capture: the rectangle is empty");
     }
-    screen::screen(rect)
+    screen::backdrop(rect)
 }
 
 impl Image {
@@ -195,58 +210,116 @@ impl Image {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_private_window_is_hidden_only_where_it_shows() {
-        let r = |l, t, rr, b| Rect {
-            left: l,
-            top: t,
-            right: rr,
-            bottom: b,
-        };
-        let monitor = r(0, 0, 10, 10);
-        // Front first: a window on the left half, over a private one that fills the monitor.
-        let windows = [(r(0, 0, 5, 10), false), (r(0, 0, 10, 10), true)];
-        let mask = hidden_pixels(monitor, &windows);
-        assert!(!mask[0], "covered by the window in front");
-        assert!(mask[7], "the private window shows on the right");
-        // On another monitor it hides nothing here.
-        let mask = hidden_pixels(monitor, &[(r(20, 0, 30, 10), true)]);
-        assert!(mask.iter().all(|h| !h));
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn window(hwnd: isize, title: &str, left: i32) -> ForegroundWindow {
+        ForegroundWindow {
+            hwnd,
+            title: title.into(),
+            process: "app".into(),
+            app: "app".into(),
+            rect: r(left, 0, left + 10, 10),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn shown(windows: &[ForegroundWindow]) -> Vec<Shown> {
+        windows
+            .iter()
+            .map(|window| Shown {
+                window: window.clone(),
+                covers: false,
+                see_through: false,
+            })
+            .collect()
     }
 
     #[test]
-    fn a_copy_of_the_screen_leaves_out_what_covers_the_window() {
-        let r = |l, t, rr, b| Rect {
-            left: l,
-            top: t,
-            right: rr,
-            bottom: b,
+    fn what_is_hidden_is_painted_out_whole_whatever_is_in_front() {
+        let windows = [(r(0, 0, 5, 10), false), (r(0, 0, 10, 10), true)];
+        let image = paint_out(solid(10, 10, [255; 3]), r(0, 0, 10, 10), &windows).unwrap();
+        assert!(image.is_black());
+        // On another monitor it hides nothing here.
+        let away = [(r(20, 0, 30, 10), true)];
+        let image = paint_out(solid(10, 10, [255; 3]), r(0, 0, 10, 10), &away).unwrap();
+        assert!(image.rgb.iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn a_picture_of_another_size_is_not_used() {
+        assert!(paint_out(solid(10, 9, [9; 3]), r(0, 0, 10, 10), &[]).is_err());
+        let mut short = solid(10, 10, [9; 3]);
+        short.rgb.truncate(3);
+        assert!(paint_out(short, r(0, 0, 10, 10), &[]).is_err());
+    }
+
+    #[test]
+    fn windows_that_changed_since_they_were_listed_give_no_picture() {
+        let listed = shown(&[window(1, "a", 0), window(2, "b", 0)]);
+        assert!(unchanged(&listed, &[window(1, "a", 0), window(2, "b", 0)]));
+        for now in [
+            vec![window(2, "b", 0), window(1, "a", 0)],
+            vec![window(1, "My bank", 0), window(2, "b", 0)],
+            vec![window(1, "a", 5), window(2, "b", 0)],
+            vec![window(3, "n", 0), window(1, "a", 0), window(2, "b", 0)],
+            vec![window(1, "a", 0)],
+        ] {
+            assert!(!unchanged(&listed, &now));
+        }
+    }
+
+    #[test]
+    fn a_change_is_listed_and_judged_again_before_the_picture_is_used() {
+        let monitor = r(0, 0, 10, 10);
+        // The window goes to a page to be hidden between the first listing and the picture.
+        let mut looked = 0;
+        let mut look = || {
+            looked += 1;
+            let title = if looked == 1 { "a" } else { "My bank" };
+            let listed = shown(&[window(1, title, 0)]);
+            Ok((listed, vec![(monitor, title == "My bank")]))
         };
-        let shown = |hwnd: isize, rect: Rect, see_through: bool| Shown {
-            window: ForegroundWindow {
-                hwnd,
-                title: String::new(),
-                process: "app.exe".into(),
-                app: "app.exe".into(),
-                rect,
-                aliases: Vec::new(),
-            },
-            covers: !see_through,
-            see_through,
+        let mut take = || Ok((solid(10, 10, [9; 3]), vec![window(1, "My bank", 0)]));
+        let image = monitor_from(monitor, &mut look, &mut take).unwrap();
+        assert!(image.is_black(), "painted out as judged the second time");
+        assert_eq!(looked, 2);
+        // One that never stops changing gives no picture.
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            Ok((solid(10, 10, [9; 3]), vec![window(1, &n.to_string(), 0)]))
         };
-        let windows = [
-            shown(1, r(0, 0, 100, 100), true),    // an overlay over everything
-            shown(2, r(80, 80, 100, 100), false), // a notification, always on top
-            shown(3, r(20, 20, 40, 40), false),   // the window's own dialog
-            shown(4, r(0, 0, 100, 100), false),   // the window
-            shown(5, r(0, 0, 100, 100), false),   // behind it
-        ];
-        assert_eq!(
-            covering(4, &windows, &|w| w.hwnd == 3),
-            [(r(80, 80, 100, 100), true)]
-        );
-        let mask = hidden_pixels(r(0, 0, 100, 100), &covering(4, &windows, &|w| w.hwnd == 3));
-        assert!(mask[90 * 100 + 90] && !mask[0] && !mask[30 * 100 + 30]);
+        let mut look = || Ok((shown(&[window(1, "a", 0)]), Vec::new()));
+        assert!(monitor_from(monitor, &mut look, &mut take).is_err());
+        assert_eq!(n, ATTEMPTS);
+    }
+
+    #[test]
+    fn a_window_that_moved_is_pictured_where_it_is_now() {
+        let (before, after) = (r(0, 0, 10, 10), r(5, 0, 15, 10));
+        let mut take = |rect| {
+            if rect == after {
+                Ok(solid(1, 1, [1; 3]))
+            } else {
+                bail!("moved")
+            }
+        };
+        assert!(retried(before, &mut take, &|| Some(after)).is_ok());
+        // An error that no move explains is not tried again.
+        let mut tries = 0;
+        let mut failing = |_| {
+            tries += 1;
+            bail!("no compositor")
+        };
+        assert!(retried(before, &mut failing, &|| Some(before)).is_err());
+        assert_eq!(tries, 1);
     }
 
     fn solid(width: u32, height: u32, color: [u8; 3]) -> Image {

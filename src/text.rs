@@ -1,6 +1,5 @@
-//! Text for the overlay, drawn with the fonts Windows already has (Segoe UI), so no font is
-//! shipped with Wayfinder. Characters Segoe UI lacks (☰ and other symbols) come from Segoe UI
-//! Symbol.
+//! Text for the overlay, drawn with the system's fonts (DejaVu, Liberation or Noto), so no font
+//! is shipped with Wayfinder. Characters the font lacks come from a symbol font.
 
 use std::path::PathBuf;
 
@@ -28,26 +27,28 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn load() -> Self {
-        let dir = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("Fonts");
+        const ROOT: &str = "/usr/share/fonts/";
         let load = |names: &[&str]| {
             names.iter().find_map(|name| {
-                let bytes = std::fs::read(dir.join(name)).ok()?;
+                let bytes = std::fs::read(PathBuf::from(ROOT).join(name)).ok()?;
                 FontArc::try_from_vec(bytes).ok()
             })
         };
         let fonts = Self {
-            regular: load(&["segoeui.ttf", "arial.ttf"]),
-            semibold: load(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]),
-            symbols: load(&["seguisym.ttf"]),
+            regular: load(&[
+                "truetype/dejavu/DejaVuSans.ttf",
+                "truetype/liberation/LiberationSans-Regular.ttf",
+                "truetype/noto/NotoSans-Regular.ttf",
+            ]),
+            semibold: load(&[
+                "truetype/dejavu/DejaVuSans-Bold.ttf",
+                "truetype/liberation/LiberationSans-Bold.ttf",
+                "truetype/noto/NotoSans-Bold.ttf",
+            ]),
+            symbols: load(&["truetype/noto/NotoSansSymbols2-Regular.ttf"]),
         };
         if fonts.regular.is_none() {
-            log::warn!(
-                "no system font found in {}: the overlay draws no text",
-                dir.display()
-            );
+            log::warn!("no font found in {ROOT}: the overlay draws no text");
         }
         fonts
     }

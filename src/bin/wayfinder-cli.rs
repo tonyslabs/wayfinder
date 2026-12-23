@@ -12,11 +12,12 @@ use wayfinder::brain::{Brain, Language, guess_language};
 use wayfinder::config::{self, CaptionSize, CaptionStyle, Config};
 use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
+use wayfinder::platform::hotkey::Hotkeys;
 use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, claude, endpoint, screen, tts, wake};
+use wayfinder::{audio, claude, endpoint, screen, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -31,6 +32,13 @@ Usage:
   wayfinder-cli uia                     list the foreground window's accessibility elements
   wayfinder-cli windows                 list the open windows a task can switch to, front first
   wayfinder-cli snap <file.png>         save a screenshot of the foreground window
+  wayfinder-cli ring [\"<text>\"] --rect <left,top,width,height>
+                                        draw the ring and a text around a rectangle of the screen
+  wayfinder-cli ring [\"<text>\"] --window <title> --name \"<control>\"
+                                        the same around a control of a window
+                                        (--say \"<sentence>\" adds the caption under it)
+  wayfinder-cli hotkey [<keys>]         hold a global hotkey (Ctrl+Alt+Space) and say when it is
+                                        pressed; --times N ends after N presses
   wayfinder-cli caption \"<text>\" --out <file.png>
                                         draw the caption over a picture, without the overlay:
                                         --style classic|glass, --size small|medium|large|huge,
@@ -114,7 +122,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         overlay: true,
         visible_to_capture: false,
         sight: Sight::Auto,
-        times: 1,
+        times: 0,
         out: None,
         model: None,
         yes: false,
@@ -169,9 +177,13 @@ fn run(raw: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
+        "ring" => cmd_ring(&args, &config_path),
+        "hotkey" => cmd_hotkey(&args),
         "snap" => {
             let file = args.positional.first().context("snap needs a file name")?;
-            cmd_snap(file, &target(&args)?)
+            // Without the settings there is no telling what is blocked: nothing is taken.
+            let config = Config::load(&config_path)?;
+            cmd_snap(file, &config, target(&args)?)
         }
         "ask" => {
             let request = args.positional.join(" ");
@@ -360,6 +372,123 @@ fn target(args: &Args) -> Result<uia::ForegroundWindow> {
     }
 }
 
+/// Draws the ring around a rectangle, or around a control of a window that may be read.
+fn cmd_ring(args: &Args, config_path: &std::path::Path) -> Result<()> {
+    let mut rest = args.positional.clone();
+    let rect = take_option(&mut rest, "--rect");
+    let name = take_option(&mut rest, "--name");
+    let say = take_option(&mut rest, "--say");
+    let text = rest.join(" ");
+    let (mark, anchor, config) = match (rect, name) {
+        (Some(rect), None) => {
+            let rect = parse_rect(&rect)?;
+            // Nothing is read, so the settings only give the looks, when there are any.
+            let config = config_path
+                .exists()
+                .then(|| Config::load(config_path).ok())
+                .flatten();
+            (rect, None, config)
+        }
+        (None, Some(name)) => {
+            // Without the settings there is no telling what is blocked: nothing is read.
+            let config = Config::load(config_path)?;
+            let blocked = |w: &uia::ForegroundWindow| {
+                voice::is_blocked(&config, w)
+                    .then(|| "this window is on blocked_windows: it is not read".to_string())
+            };
+            let mut window = target(args)?;
+            let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
+            let element = find_control(&snapshot.elements, &name)?;
+            (element.rect, Some(snapshot.window.rect), Some(config))
+        }
+        _ => bail!("ring needs either --rect or --name (with --window)\n\n{USAGE}"),
+    };
+    let state = config::State::load();
+    let overlay = Overlay::start(overlay::Options {
+        point_seconds: config.as_ref().map_or(8.0, |c| c.point_seconds),
+        visible_to_capture: args.visible_to_capture,
+        accent: config
+            .as_ref()
+            .and_then(|c| overlay::parse_color(&c.accent)),
+        caption: overlay::Caption {
+            style: state.caption_style,
+            size: state.caption_size,
+        },
+    })?;
+    overlay.point(Mark::Area(mark), &text);
+    if let Some(sentence) = say {
+        overlay.status(overlay::Status::Answer, &sentence, anchor);
+    }
+    overlay.finish();
+    Ok(())
+}
+
+/// `left,top,width,height`.
+fn parse_rect(text: &str) -> Result<Rect> {
+    let n: Vec<i32> = text
+        .split(',')
+        .map(|n| n.trim().parse())
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("--rect is left,top,width,height, not {text:?}"))?;
+    match n[..] {
+        [left, top, width, height]
+            if (1..=32_767).contains(&width)
+                && (1..=32_767).contains(&height)
+                && left.unsigned_abs() <= 32_767
+                && top.unsigned_abs() <= 32_767 =>
+        {
+            Ok(Rect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            })
+        }
+        _ => bail!("--rect is left,top,width,height, not {text:?}"),
+    }
+}
+
+/// The control named `name`, or else the first whose name contains it (ignoring case).
+fn find_control<'a>(elements: &'a [uia::UiElement], name: &str) -> Result<&'a uia::UiElement> {
+    let wanted = name.trim().to_lowercase();
+    if wanted.is_empty() {
+        bail!("--name needs the control's name");
+    }
+    elements
+        .iter()
+        .find(|e| e.whole_name().to_lowercase() == wanted)
+        .or_else(|| {
+            elements
+                .iter()
+                .find(|e| e.whole_name().to_lowercase().contains(&wanted))
+        })
+        .with_context(|| format!("the window has no control named {name:?}"))
+}
+
+fn cmd_hotkey(args: &Args) -> Result<()> {
+    let keys = args
+        .positional
+        .first()
+        .map_or("Ctrl+Alt+Space", String::as_str);
+    let (modifiers, key) = config::parse_hotkey(keys)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hotkeys = Hotkeys::new(Box::new(move |id| {
+        let _ = tx.send(id);
+    }))?;
+    hotkeys.add(1, modifiers, key)?;
+    println!("holding {keys} (Ctrl+C to stop)");
+    let mut presses = 0;
+    while rx.recv().is_ok() {
+        presses += 1;
+        println!("{keys} pressed ({presses})");
+        // Without `--times` it goes on until Ctrl+C.
+        if args.times > 0 && presses >= args.times {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Draws the caption over a picture as the overlay would draw it on screen, without drawing
 /// anything on screen: to try a style and a size, and for pictures of it.
 fn cmd_caption(args: &Args, config_path: &std::path::Path) -> Result<()> {
@@ -520,18 +649,35 @@ fn cmd_uia(config: &Config, mut window: uia::ForegroundWindow) -> Result<()> {
     Ok(())
 }
 
-fn cmd_snap(file: &str, window: &uia::ForegroundWindow) -> Result<()> {
+/// Saves a picture of a window that is not on `blocked_windows`, checked before and after it is
+/// taken, to a new file only the user can read.
+fn cmd_snap(file: &str, config: &Config, mut window: uia::ForegroundWindow) -> Result<()> {
     let started = Instant::now();
-    let image = capture::capture_window(window)?;
-    std::fs::write(file, image.to_png()?)?;
+    let blocked = |w: &uia::ForegroundWindow| {
+        voice::is_blocked(config, w)
+            .then(|| "this window is on blocked_windows: it is not pictured".to_string())
+    };
+    let png = screen::read_picture(&mut window, u32::MAX, &blocked)?;
+    write_new(std::path::Path::new(file), &png)?;
     println!(
-        "{}×{} of \"{}\" saved to {file} in {} ms",
-        image.width,
-        image.height,
+        "\"{}\" saved to {file} in {} ms",
         window.title,
         started.elapsed().as_millis()
     );
     Ok(())
+}
+
+/// A file that was not there, readable and writable by the user alone.
+fn write_new(file: &std::path::Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut f| f.write_all(contents))
+        .with_context(|| format!("could not create {}", file.display()))
 }
 
 fn cmd_servers(config: &Config) -> Result<()> {
@@ -1240,6 +1386,15 @@ mod tests {
         assert_eq!(args.positional.join(" "), "where is it");
         assert_eq!(args.delay, Duration::from_millis(500));
         assert_eq!(args.sight, Sight::Screenshot);
+    }
+
+    #[test]
+    fn a_rectangle_is_read_as_place_and_size() {
+        let r = parse_rect("10, -5,100,40").unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (10, -5, 110, 35));
+        for bad in ["", "1,2,3", "1,2,0,4", "a,b,c,d", "0,0,99999,1"] {
+            assert!(parse_rect(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

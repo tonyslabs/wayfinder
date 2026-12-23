@@ -24,6 +24,8 @@ use crate::uia::{ForegroundWindow, Rect, Surface};
 pub struct OnScreen {
     pub window: ForegroundWindow,
     pub surface: Surface,
+    /// The child of the root that holds it: itself, unless a window manager framed it.
+    pub(super) frame: u32,
     /// One the user can switch to (in the taskbar and Alt+Tab).
     pub switchable: bool,
 }
@@ -44,6 +46,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE,
         _NET_WM_STATE_SKIP_TASKBAR,
         _GTK_FRAME_EXTENTS,
+        _WAYFINDER_OVERLAY,
     }
 }
 
@@ -52,10 +55,10 @@ const TEXT_UNITS: u32 = 4096;
 /// How far below a child of the root a reparenting window manager puts the app's window.
 const FRAME_DEPTH: usize = 3;
 
-struct X {
-    conn: RustConnection,
-    screen: usize,
-    root: u32,
+pub(super) struct X {
+    pub(super) conn: RustConnection,
+    pub(super) screen: usize,
+    pub(super) root: u32,
     atoms: Atoms,
     has_res: bool,
     has_shape: bool,
@@ -125,7 +128,7 @@ fn about_window<T>(reply: std::result::Result<T, ReplyError>) -> Result<Option<T
 }
 
 impl X {
-    fn connect(display: Option<&str>) -> Result<Self> {
+    pub(super) fn connect(display: Option<&str>) -> Result<Self> {
         let (conn, screen) = x11rb::connect(display).context("no X server to ask (DISPLAY)")?;
         let root = conn.setup().roots[screen].root;
         let atoms = Atoms::new(&conn)?.reply()?;
@@ -147,7 +150,11 @@ impl X {
         })
     }
 
-    fn property(&self, window: u32, atom: impl Into<Atom>) -> Option<xproto::GetPropertyReply> {
+    pub(super) fn property(
+        &self,
+        window: u32,
+        atom: impl Into<Atom>,
+    ) -> Option<xproto::GetPropertyReply> {
         let reply = self
             .conn
             .get_property(false, window, atom.into(), AtomEnum::ANY, 0, TEXT_UNITS)
@@ -157,14 +164,14 @@ impl X {
         (reply.type_ != x11rb::NONE).then_some(reply)
     }
 
-    fn numbers(&self, window: u32, atom: impl Into<Atom>) -> Vec<u32> {
+    pub(super) fn numbers(&self, window: u32, atom: impl Into<Atom>) -> Vec<u32> {
         self.property(window, atom)
             .and_then(|p| p.value32().map(Iterator::collect))
             .unwrap_or_default()
     }
 
     /// A text property; Latin-1 unless its type is UTF-8.
-    fn text(&self, window: u32, atom: impl Into<Atom>) -> Option<String> {
+    pub(super) fn text(&self, window: u32, atom: impl Into<Atom>) -> Option<String> {
         let p = self.property(window, atom)?;
         Some(if p.type_ == self.atoms.UTF8_STRING {
             String::from_utf8_lossy(&p.value).into_owned()
@@ -212,7 +219,7 @@ impl X {
     }
 
     /// Where a window is on the screen, its border included.
-    fn rect(&self, window: u32) -> Result<Option<Rect>> {
+    pub(super) fn rect(&self, window: u32) -> Result<Option<Rect>> {
         let Some(g) = about_window(self.conn.get_geometry(window)?.reply())? else {
             return Ok(None);
         };
@@ -231,15 +238,57 @@ impl X {
         }))
     }
 
-    fn describe(&self, window: u32) -> Result<ForegroundWindow> {
+    pub(super) fn describe(&self, window: u32) -> Result<ForegroundWindow> {
         let rect = self.rect(window)?.context("the window is gone")?;
-        Ok(described(
+        let mut found = described(
             window,
             self.title(window),
             self.class(window),
             owner_of(self.pid(window)),
             rect,
-        ))
+        );
+        if let Some(top) = self.top_of(window) {
+            self.mixed(top, &mut found)?;
+        }
+        Ok(found)
+    }
+
+    /// The app windows a child of the root holds.
+    pub(super) fn clients_in(&self, top: u32) -> Result<Vec<u32>> {
+        let mut found = Vec::new();
+        let mut level = vec![top];
+        for _ in 0..=FRAME_DEPTH {
+            let mut below = Vec::new();
+            for window in level {
+                if self.property(window, self.atoms.WM_STATE).is_some() {
+                    found.push(window);
+                } else {
+                    below.extend(self.children(window)?);
+                }
+            }
+            level = below;
+        }
+        Ok(found)
+    }
+
+    /// A frame that holds several apps' windows is private: it is not known which one shows
+    /// where. It goes by the names of all of them, so `blocked_windows` finds any.
+    fn mixed(&self, top: u32, window: &mut ForegroundWindow) -> Result<()> {
+        let clients = self.clients_in(top)?;
+        if clients.len() < 2 {
+            return Ok(());
+        }
+        let titles: Vec<String> = clients.iter().map(|&c| self.title(c)).collect();
+        window.title = titles.join(" | ");
+        for client in clients {
+            window.aliases.extend(self.class(client));
+            window
+                .aliases
+                .extend(Some(owner_of(self.pid(client)).comm).filter(|c| !c.is_empty()));
+        }
+        window.process.clear();
+        window.app.clear();
+        Ok(())
     }
 
     fn children(&self, window: u32) -> Result<Vec<u32>> {
@@ -266,7 +315,7 @@ impl X {
     }
 
     /// The child of the root that holds a window.
-    fn top_of(&self, mut window: u32) -> Option<u32> {
+    pub(super) fn top_of(&self, mut window: u32) -> Option<u32> {
         for _ in 0..32 {
             let tree = self.conn.query_tree(window).ok()?.reply().ok()?;
             if tree.parent == self.root {
@@ -280,7 +329,12 @@ impl X {
         None
     }
 
-    fn composited(&self) -> bool {
+    pub(super) fn composited(&self) -> bool {
+        self.compositor() != x11rb::NONE
+    }
+
+    /// The compositor's window, `NONE` without one.
+    pub(super) fn compositor(&self) -> u32 {
         let name = format!("_NET_WM_CM_S{}", self.screen);
         let owner = || -> Option<u32> {
             let atom = self.conn.intern_atom(false, name.as_bytes()).ok()?;
@@ -289,7 +343,7 @@ impl X {
             Some(owner.reply().ok()?.owner)
         };
         // Not known: taken to be there, so no window is said to hide another.
-        owner().is_none_or(|o| o != x11rb::NONE)
+        owner().unwrap_or(u32::MAX)
     }
 
     fn surface(&self, top: u32, client: u32, depth: u8, composited: bool) -> Surface {
@@ -335,7 +389,29 @@ impl X {
                 .contains(&self.atoms._NET_WM_STATE_SKIP_TASKBAR)
     }
 
-    fn on_screen(&self) -> Result<Vec<OnScreen>> {
+    /// The property an overlay window carries to be left out of pictures.
+    pub(super) fn overlay_mark(&self) -> Atom {
+        self.atoms._WAYFINDER_OVERLAY
+    }
+
+    /// One of Wayfinder's overlay windows that pictures leave out: marked, not managed by the
+    /// window manager and letting every click through. It hides nothing and is never drawn, so
+    /// a program that passes for one only takes itself out of the pictures.
+    pub(super) fn is_overlay(&self, window: u32, override_redirect: bool) -> bool {
+        override_redirect
+            && self.has_shape
+            && self
+                .property(window, self.atoms._WAYFINDER_OVERLAY)
+                .is_some()
+            && self
+                .conn
+                .shape_get_rectangles(window, shape::SK::INPUT)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.rectangles.is_empty())
+    }
+
+    pub(super) fn on_screen(&self) -> Result<Vec<OnScreen>> {
         let tree = self.conn.query_tree(self.root)?.reply()?;
         let screen = self.rect(self.root)?.context("the screen has no size")?;
         let listed = self.numbers(self.root, self.atoms._NET_CLIENT_LIST);
@@ -349,6 +425,7 @@ impl X {
             };
             if attributes.map_state != MapState::VIEWABLE
                 || attributes.class == WindowClass::INPUT_ONLY
+                || self.is_overlay(top, attributes.override_redirect)
             {
                 continue;
             }
@@ -362,16 +439,19 @@ impl X {
                 continue;
             };
             let client = self.client(top)?;
+            let mut window = described(
+                client,
+                self.title(client),
+                self.class(client),
+                owner_of(self.pid(client)),
+                // The frame's: all of what shows.
+                rect,
+            );
+            self.mixed(top, &mut window)?;
             found.push(OnScreen {
-                window: described(
-                    client,
-                    self.title(client),
-                    self.class(client),
-                    owner_of(self.pid(client)),
-                    // The frame's: all of what shows.
-                    rect,
-                ),
+                window,
                 surface: self.surface(top, client, geometry.depth, composited),
+                frame: top,
                 switchable: self.switchable(client, attributes.override_redirect, &listed),
             });
         }
@@ -491,7 +571,7 @@ impl X {
 /// The connection to the X server, kept between calls and made again after it fails.
 static SERVER: Mutex<Option<Arc<X>>> = Mutex::new(None);
 
-fn server() -> Result<Arc<X>> {
+pub(super) fn server() -> Result<Arc<X>> {
     let mut kept = SERVER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(x) = kept.as_ref()
         && x.conn.get_input_focus().is_ok_and(|c| c.reply().is_ok())
@@ -610,38 +690,11 @@ pub fn bring_to_front(_window: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
-
     use x11rb::protocol::xproto::{CreateWindowAux, PropMode};
     use x11rb::wrapper::ConnectionExt as _;
 
+    use super::super::test_server::Server;
     use super::*;
-
-    /// An X server of the test's own, so the user's desktop is not touched.
-    struct Server(Child);
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    fn start() -> Option<(Server, String)> {
-        let mut child = Command::new("Xvfb")
-            .args(["-displayfd", "1", "-screen", "0", "800x600x24"])
-            .args(["-nolisten", "tcp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let out = child.stdout.take()?;
-        let server = Server(child);
-        let mut number = String::new();
-        BufReader::new(out).read_line(&mut number).ok()?;
-        Some((server, format!(":{}", number.trim().parse::<u32>().ok()?)))
-    }
 
     fn window(x: &X, class: WindowClass, over: bool, at: i16, map: bool) -> u32 {
         let id = x.conn.generate_id().unwrap();
@@ -680,11 +733,10 @@ mod tests {
 
     #[test]
     fn every_window_that_shows_is_listed_front_first_and_dialogs_tell_their_owner() {
-        let Some((_server, display)) = start() else {
-            eprintln!("Xvfb is not installed: not tested");
+        let Some(server) = Server::plain() else {
             return;
         };
-        let x = X::connect(Some(&display)).unwrap();
+        let x = server.x();
         let app = window(&x, WindowClass::INPUT_OUTPUT, false, 0, true);
         set_text(&x, app, AtomEnum::WM_NAME, "Vault");
         set_text(&x, app, AtomEnum::WM_CLASS, "keepassxc\0KeePassXC\0");

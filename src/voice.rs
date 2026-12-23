@@ -1243,28 +1243,26 @@ impl Assistant {
         // themselves painted black: every window that shows, dialogs and tool windows too, not
         // only those listed above.
         // Without the list of windows there is no telling what to paint black: no pictures.
-        let (pngs, painted_out): (Vec<Vec<u8>>, usize) = match uia::shown_windows() {
-            Ok(shown) => {
-                let open: Vec<(uia::Rect, bool)> = shown
-                    .iter()
-                    .flat_map(|w| painted(w.window.rect, w.covers, showing(&w.window)))
-                    .collect();
-                let pngs = capture::monitors()
-                    .into_iter()
-                    .filter_map(|m| {
-                        capture::monitor_without(m, &open)
-                            .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
-                            .map_err(|e| info!("a monitor could not be captured: {e:#}"))
-                            .ok()
-                    })
-                    .collect();
-                (pngs, open.iter().filter(|(_, hidden)| *hidden).count())
-            }
-            Err(e) => {
-                info!("the windows could not be listed, so no picture is taken: {e:#}");
-                (Vec::new(), 0)
-            }
+        let mut painted_out = 0;
+        // The windows are listed and judged again for each try at each monitor.
+        let mut look = || {
+            let shown = uia::shown_windows()?;
+            let open: Vec<(uia::Rect, bool)> = shown
+                .iter()
+                .flat_map(|w| painted(w.window.rect, w.covers, showing(&w.window)))
+                .collect();
+            painted_out = open.iter().filter(|(_, hidden)| *hidden).count();
+            Ok((shown, open))
         };
+        let pngs: Vec<Vec<u8>> = capture::monitors()
+            .into_iter()
+            .filter_map(|m| {
+                capture::monitor_without(m, &mut look)
+                    .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
+                    .map_err(|e| info!("a monitor could not be captured: {e:#}"))
+                    .ok()
+            })
+            .collect();
         info!(
             "{} monitor(s) captured, {} window(s) painted out",
             pngs.len(),

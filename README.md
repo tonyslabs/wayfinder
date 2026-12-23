@@ -21,7 +21,7 @@ Llamarlo por su nombre o con una tecla, pedirle algo en español o inglés y que
 
 - [x] Compila y pasa los tests en Linux
 - [x] Lectura de ventanas y controles
-- [ ] Capturas, anillo en pantalla y atajos
+- [x] Capturas, anillo en pantalla y atajos
 - [ ] Gemini para el modelo y la voz
 - [ ] Acciones, música, voz hablada y bandeja
 

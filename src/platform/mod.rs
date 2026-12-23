@@ -9,12 +9,15 @@ pub mod a11y;
 pub mod audio;
 pub mod capture;
 pub mod desktop;
+pub mod hotkey;
 pub mod input;
 pub mod media;
 pub mod overlay;
 pub mod process;
 pub mod secrets;
 pub mod shell;
+#[cfg(test)]
+mod test_server;
 
 use anyhow::{Result, anyhow};
 

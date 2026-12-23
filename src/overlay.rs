@@ -337,6 +337,8 @@ struct Ui {
     /// The number the next kept drawing gets.
     next_number: usize,
     pill_state: Option<PillState>,
+    /// Where the caption is, for the rings' labels to keep clear of it.
+    pill_rect: Option<Rect>,
     cursor: Layer,
     cursor_state: Option<CursorState>,
     quit_when_idle: bool,
@@ -392,6 +394,13 @@ impl Layer {
         }
     }
 
+    /// Above the app windows that opened or came to the front since it was drawn.
+    fn keep_above(&self) {
+        if self.visible {
+            self.surface.keep_above();
+        }
+    }
+
     fn hide(&mut self) {
         if self.visible {
             self.surface.hide();
@@ -428,6 +437,7 @@ impl Ui {
             points: Vec::new(),
             next_number: 1,
             pill_state: None,
+            pill_rect: None,
             cursor: make()?,
             cursor_state: None,
             quit_when_idle: false,
@@ -545,6 +555,7 @@ impl Ui {
                 self.clear_points();
                 self.hide_cursor();
                 self.pill_state = None;
+                self.pill_rect = None;
                 self.glass = None;
                 self.pill.hide();
             }
@@ -623,6 +634,9 @@ impl Ui {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        for layer in self.rings.iter().chain([&self.pill, &self.cursor]) {
+            layer.keep_above();
+        }
         if let Some(c) = &self.cursor_state {
             if now >= c.until {
                 self.hide_cursor();
@@ -652,6 +666,7 @@ impl Ui {
         if let Some(pill) = &self.pill_state {
             if pill.until.is_some_and(|until| now >= until) {
                 self.pill_state = None;
+                self.pill_rect = None;
                 self.glass = None;
                 self.pill.hide();
             } else if pill.status.animated()
@@ -731,7 +746,13 @@ impl Ui {
             (text_w + 2.0 * pad_x).ceil() as i32,
             (lines.len() as f32 * line_h + 2.0 * pad_y).ceil() as i32,
         );
-        let label = place_label(&ring, label_size, &monitor.work, (8.0 * s) as i32);
+        let label = place_label(
+            &ring,
+            label_size,
+            &monitor.work,
+            (8.0 * s) as i32,
+            self.pill_rect.as_ref(),
+        );
 
         let grow = 16.0 * s;
         let margin = (grow + 6.0 * s).ceil() as i32;
@@ -900,6 +921,13 @@ impl Ui {
         );
         self.pill
             .present(&pixmap, place.left - margin, place.top - margin);
+        // It appeared or moved: the labels make way.
+        if self.pill_rect != Some(place) {
+            self.pill_rect = Some(place);
+            for i in 0..self.points.len() {
+                self.draw_point(i);
+            }
+        }
     }
 }
 
@@ -997,7 +1025,7 @@ fn screen_backdrop(area: Rect, bounds: Rect, margin: i32, s: f32) -> Option<Back
     if inside.is_empty() {
         return None;
     }
-    let image = match capture::screen_area(inside) {
+    let image = match capture::backdrop(inside) {
         Ok(image) => image,
         Err(e) => {
             log::debug!("the glass has nothing behind it: {e:#}");
@@ -1328,28 +1356,44 @@ fn union(a: &Rect, b: &Rect) -> Rect {
 }
 
 /// The label goes under the ring, aligned to its left edge; above it when there is no room
-/// below; inside its top edge when there is room for neither. It always stays on the monitor.
-pub fn place_label(ring: &Rect, (w, h): (i32, i32), work: &Rect, gap: i32) -> Rect {
+/// below; inside its top edge when there is room for neither. It keeps clear of `avoid` (the
+/// caption), going past it if need be, and always stays on the monitor.
+pub fn place_label(
+    ring: &Rect,
+    (w, h): (i32, i32),
+    work: &Rect,
+    gap: i32,
+    avoid: Option<&Rect>,
+) -> Rect {
     let edge = 4;
     let x = ring.left.min(work.right - w - edge).max(work.left + edge);
-    let below = ring.bottom + gap;
-    let above = ring.top - gap - h;
-    let y = if below + h <= work.bottom - edge {
-        below
-    } else if above >= work.top + edge {
-        above
-    } else {
-        (ring.top + gap).clamp(
-            work.top + edge,
-            (work.bottom - h - edge).max(work.top + edge),
-        )
-    };
-    Rect {
+    let at = |y: i32| Rect {
         left: x,
         top: y,
         right: x + w,
         bottom: y + h,
+    };
+    let fits = |y: i32| y >= work.top + edge && y + h <= work.bottom - edge;
+    let inside = (ring.top + gap).clamp(
+        work.top + edge,
+        (work.bottom - h - edge).max(work.top + edge),
+    );
+    let mut places = vec![ring.bottom + gap, ring.top - gap - h];
+    places.retain(|&y| fits(y));
+    places.push(inside);
+    if let Some(a) = avoid {
+        places.extend(
+            [a.top - gap - h, a.bottom + gap]
+                .into_iter()
+                .filter(|&y| fits(y)),
+        );
     }
+    let clear = |y: i32| avoid.is_none_or(|a| !at(y).intersects(a));
+    at(places
+        .iter()
+        .copied()
+        .find(|&y| clear(y))
+        .unwrap_or(places[0]))
 }
 
 /// The pill goes centred under the window it is about; inside the window's bottom edge when the
@@ -1521,7 +1565,7 @@ mod tests {
             bottom: 140,
         };
         assert_eq!(
-            place_label(&ring, (120, 30), &WORK, 8),
+            place_label(&ring, (120, 30), &WORK, 8, None),
             Rect {
                 left: 100,
                 top: 148,
@@ -1535,7 +1579,7 @@ mod tests {
             right: 200,
             bottom: 1030,
         };
-        assert_eq!(place_label(&low, (120, 30), &WORK, 8).bottom, 982);
+        assert_eq!(place_label(&low, (120, 30), &WORK, 8, None).bottom, 982);
     }
 
     #[test]
@@ -1546,8 +1590,46 @@ mod tests {
             right: 1915,
             bottom: 130,
         };
-        let label = place_label(&ring, (200, 30), &WORK, 8);
+        let label = place_label(&ring, (200, 30), &WORK, 8, None);
         assert_eq!(label.right, 1916);
+    }
+
+    #[test]
+    fn the_label_and_the_caption_do_not_overlap() {
+        let window = Rect {
+            left: 360,
+            top: 200,
+            right: 920,
+            bottom: 520,
+        };
+        // A button near the window's bottom edge: the caption goes where its label would.
+        let ring = Rect {
+            left: 690,
+            top: 456,
+            right: 800,
+            bottom: 502,
+        };
+        let pill = place_pill((240, 40), Some(&window), &WORK, 10);
+        let usual = place_label(&ring, (150, 30), &WORK, 8, None);
+        assert!(usual.intersects(&pill), "the case that overlapped");
+        let label = place_label(&ring, (150, 30), &WORK, 8, Some(&pill));
+        assert!(!label.intersects(&pill));
+        assert_eq!(label.bottom, ring.top - 8);
+        // No room above the ring: past the caption.
+        let high = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 30,
+        };
+        let under = Rect {
+            left: 0,
+            top: 35,
+            right: 300,
+            bottom: 75,
+        };
+        let label = place_label(&high, (80, 30), &WORK, 8, Some(&under));
+        assert!(!label.intersects(&under));
     }
 
     #[test]
