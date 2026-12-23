@@ -345,6 +345,20 @@ struct Frame<Id> {
     active: bool,
 }
 
+/// Whether `name` is the window's title with a note before the app's name, as Chromium writes
+/// it for screen readers: "Page: Part of group Work - Brave", "Page - Audio playing - Brave".
+fn annotated(name: &str, title: &str) -> bool {
+    let Some((page, app)) = title.rsplit_once(" - ") else {
+        return false;
+    };
+    !page.is_empty()
+        && name
+            .strip_prefix(page)
+            .and_then(|rest| rest.strip_suffix(app))
+            .and_then(|rest| rest.strip_suffix(" - "))
+            .is_some_and(|note| note.starts_with(": ") || note.starts_with(" - "))
+}
+
 /// Whether two rectangles are the same window's: its toolkit may count its own decorations.
 fn same_place(a: Rect, b: Rect) -> bool {
     const SLACK: i32 = 8;
@@ -393,12 +407,22 @@ fn pick_frame<Id>(
 ) -> Option<Id> {
     let title = title.trim();
     let all = frames.len();
+    let exact = frames.iter().any(|f| f.name.trim() == title);
     let (mut there, elsewhere): (Vec<_>, Vec<_>) = frames
         .into_iter()
-        .filter(|f| f.name.trim() == title)
+        .filter(|f| {
+            let name = f.name.trim();
+            name == title || (!exact && annotated(name, title))
+        })
         .partition(|f| places.iter().any(|&p| same_place(f.rect, p)));
-    if there.is_empty() && only_window && all == 1 {
+    // A name that only resembles the title is never taken for a window somewhere else.
+    if there.is_empty() && exact && only_window && all == 1 {
         there = elsewhere;
+    }
+    // A name that only resembles the title could be another window's: it has to be the app's
+    // only one, or the active frame of the window in front.
+    if !exact && !(only_window && all == 1) {
+        there.retain(|f| in_front && f.active);
     }
     if there.len() > 1 && in_front {
         there.retain(|f| f.active);
@@ -974,6 +998,66 @@ mod tests {
         assert_eq!(window_origin(at(0, 0), at(960, 30)), Some((960, 30)));
         assert_eq!(window_origin(at(0, 0), at(0, 0)), Some((0, 0)));
         assert_eq!(window_origin(at(960, 30), at(960, 30)), None);
+    }
+
+    #[test]
+    fn a_name_that_only_resembles_the_title_needs_more_than_that() {
+        let title = "Disney+ - Brave Origin";
+        let noted = "Disney+: Part of group Work - Brave Origin";
+        let here = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let there = Rect {
+            left: 900,
+            right: 1700,
+            ..here
+        };
+        let frame = |name: &str, rect, active, id| Frame {
+            name: name.to_string(),
+            rect,
+            active,
+            id,
+        };
+        let pick = |frames, only, front| pick_frame(frames, title, &[here], only, front);
+        // The app's one window, asked about from a terminal.
+        assert_eq!(
+            pick(vec![frame(noted, here, false, 1)], true, false),
+            Some(1)
+        );
+        assert_eq!(pick(vec![frame(noted, there, true, 1)], true, true), None);
+        let two = |active| {
+            vec![
+                frame(noted, here, active, 1),
+                frame("Bank - Brave Origin", here, false, 2),
+            ]
+        };
+        assert_eq!(pick(two(true), false, true), Some(1));
+        assert_eq!(pick(two(false), false, true), None);
+        assert_eq!(pick(two(true), false, false), None);
+        let both = vec![frame(noted, here, true, 1), frame(title, here, false, 2)];
+        assert_eq!(pick(both, false, true), Some(2));
+    }
+
+    #[test]
+    fn a_name_with_chromiums_note_is_the_titles() {
+        let title = "Disney+ - Brave Origin";
+        for name in [
+            "Disney+: Parte del grupo ✅Claude - Brave Origin",
+            "Disney+ - Reproduciendo audio - Brave Origin",
+        ] {
+            assert!(annotated(name, title), "{name}");
+        }
+        for name in [
+            "Disney+ Hotstar - Brave Origin",
+            "Disney+: Parte del grupo X - Firefox",
+            "Banco - Brave Origin",
+            "Disney+ - Brave Origin",
+        ] {
+            assert!(!annotated(name, title), "{name}");
+        }
     }
 
     #[test]

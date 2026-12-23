@@ -109,6 +109,7 @@ const TERMINALS: &[&str] = &[
     "ghostty",
     "gnome-terminal-server",
     "guake",
+    "herdr-app",
     "kgx",
     "kitty",
     "konsole",
