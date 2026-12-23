@@ -219,7 +219,7 @@ pub struct Answer {
 pub struct NextStep {
     pub action: String,
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_empty")]
     pub text: String,
 }
 
@@ -228,7 +228,7 @@ pub struct NextStep {
 struct StepAnswer {
     #[serde(flatten)]
     step: Step,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_empty")]
     then: Vec<NextStep>,
 }
 
@@ -244,7 +244,7 @@ pub struct Step {
     /// The element's exact name (or `#id` for one without a name).
     pub name: Option<String>,
     /// What to type, or the key to press.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_empty")]
     pub text: String,
     pub reply: String,
     /// A click chosen from a screenshot (`Brain::step_from_screenshot`): the spot, in thousandths
@@ -473,7 +473,7 @@ impl Brain {
                 names.push(o.clone());
             }
         }
-        let names = serde_json::to_string(&names)?;
+        let name = name_schema(&names)?;
         let (then_actions, then_most) = if may_finish {
             (
                 r#"["click","type","add","keys","press","scroll","done"]"#,
@@ -486,7 +486,7 @@ impl Brain {
             )
         };
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","look","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","look","done","stop"]}},"name":{name},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{name},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -1137,6 +1137,33 @@ fn element_names(snapshot: &UiSnapshot) -> Vec<String> {
     names
 }
 
+/// The names a schema may list, one by one and together: past this Gemini refuses it as too
+/// complex, and a page's titles and links get there.
+const NAME_CHARS: usize = 80;
+const ALL_NAME_CHARS: usize = 4000;
+
+/// What the schema says `name` may be: one of the names, or any text when they are too long to
+/// list. A click or a drag on a name that is on no control is refused when the step is planned.
+fn name_schema(names: &[String]) -> Result<String> {
+    let lengths = names.iter().map(|n| n.chars().count());
+    if lengths.clone().any(|n| n > NAME_CHARS) || lengths.sum::<usize>() > ALL_NAME_CHARS {
+        return Ok(r#"{"type":["string","null"]}"#.to_string());
+    }
+    let names = serde_json::to_string(names)?;
+    Ok(format!(
+        r#"{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}}"#
+    ))
+}
+
+/// A field the model may also give as null.
+fn or_empty<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Notes for the model, one per line after a blank line; nothing without notes.
 fn notes_block(notes: &[String]) -> String {
     let said: Vec<&String> = notes.iter().filter(|n| !n.starts_with(DATA)).collect();
@@ -1569,5 +1596,25 @@ mod tests {
         let steps = planned_after(then, "", true);
         assert_eq!(steps.len(), MAX_THEN + 1);
         assert_eq!(steps.last().map(|s| s.action.as_str()), Some("done"));
+    }
+
+    #[test]
+    fn long_names_are_not_listed_in_the_schema() {
+        let short = vec!["Save".to_string(), "Open".to_string()];
+        assert!(
+            name_schema(&short)
+                .unwrap()
+                .contains(r#""enum":["Save","Open"]"#)
+        );
+        let long = vec!["a".repeat(NAME_CHARS + 1)];
+        assert!(!name_schema(&long).unwrap().contains("enum"));
+        let many: Vec<String> = (0..300)
+            .map(|i| format!("Link number {i} of the page"))
+            .collect();
+        assert!(!name_schema(&many).unwrap().contains("enum"));
+        let step: Step =
+            serde_json::from_str(r#"{"reply":"r","action":"click","name":"Save","text":null}"#)
+                .unwrap();
+        assert_eq!(step.text, "");
     }
 }
