@@ -11,7 +11,22 @@ use crate::{act, capture};
 
 /// The window's controls, and in its `window` the title it had once they were read.
 pub fn snapshot(window: &ForegroundWindow, max: usize) -> Result<UiSnapshot> {
+    if window.is_desktop() {
+        return Ok(nothing_in(window));
+    }
     uia::snapshot(window.clone(), max)
+}
+
+/// A snapshot with nothing in it, of a window that is not read.
+pub fn nothing_in(window: &ForegroundWindow) -> UiSnapshot {
+    UiSnapshot {
+        window: window.clone(),
+        elements: Vec::new(),
+        values: Vec::new(),
+        unread: Vec::new(),
+        total: 0,
+        took_ms: 0,
+    }
 }
 
 /// A picture of the window, as PNG, no side longer than `max_side`.
@@ -295,6 +310,9 @@ pub fn front() -> Option<ForegroundWindow> {
 
 /// The window as it is now (where it is, and its title), or `None` when it is gone.
 pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
+    if window.is_desktop() {
+        return Some(window.clone());
+    }
     if !uia::is_window(window.hwnd) {
         return None;
     }

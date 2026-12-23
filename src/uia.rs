@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::platform::{a11y, desktop, process};
 
@@ -132,6 +132,11 @@ const TERMINALS: &[&str] = &[
 ];
 
 impl ForegroundWindow {
+    /// The stand-in of `front_or_desktop`: no window at all.
+    pub fn is_desktop(&self) -> bool {
+        self.hwnd == 0 && self.process == NO_WINDOW
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.names()
             .iter()
@@ -246,6 +251,68 @@ pub fn open_windows(max: usize) -> Vec<ForegroundWindow> {
         .filter(|w| !w.title.trim().is_empty() && !w.app.to_lowercase().starts_with("wayfinder"))
         .take(max)
         .collect()
+}
+
+/// `open_windows`, followed by those of other desktops, which can be switched to but not read
+/// or pictured until then. At most `max`.
+pub fn switchable_windows(max: usize) -> Vec<ForegroundWindow> {
+    let mut all = open_windows(max);
+    let hidden = desktop::hidden().unwrap_or_else(|e| {
+        log::warn!("{e:#}");
+        Vec::new()
+    });
+    let ours = |w: &ForegroundWindow| w.app.to_lowercase().starts_with("wayfinder");
+    all.extend(
+        hidden
+            .into_iter()
+            .filter(|w| !w.title.trim().is_empty() && !ours(w)),
+    );
+    all.truncate(max);
+    all
+}
+
+/// The process name of the stand-in for "no window is in front".
+const NO_WINDOW: &str = "desktop";
+
+/// The window in front; on an empty desktop, a stand-in in which nothing is read or done, from
+/// which a task can still switch to a window or open an app.
+pub fn front_or_desktop() -> Result<ForegroundWindow> {
+    if let Some(window) = desktop::active_window()? {
+        return Ok(window);
+    }
+    // A password prompt may take the keyboard without ever having the focus.
+    if desktop::on_screen()?
+        .iter()
+        .any(|w| asks_a_password(&w.window))
+    {
+        bail!("a password prompt is on screen");
+    }
+    let screen = crate::platform::capture::monitors();
+    Ok(ForegroundWindow {
+        hwnd: 0,
+        title: "no window in front".into(),
+        app: NO_WINDOW.into(),
+        process: NO_WINDOW.into(),
+        rect: screen.first().copied().unwrap_or_default(),
+        aliases: Vec::new(),
+    })
+}
+
+/// Programs that show their own dialog for a password, over everything.
+const PASSWORD_PROMPTS: &[&str] = &[
+    "pinentry",
+    "ssh-askpass",
+    "gcr-prompter",
+    "polkit",
+    "lxpolkit",
+    "kwalletd",
+];
+
+fn asks_a_password(window: &ForegroundWindow) -> bool {
+    window.names().iter().any(|(_, name)| {
+        let name = name.to_lowercase();
+        PASSWORD_PROMPTS.iter().any(|p| name.contains(p))
+    })
 }
 
 /// A window that shows on screen, whatever it is.
@@ -1190,6 +1257,22 @@ mod tests {
         assert_eq!((text.chars().count(), unread), (VALUE_CHARS, true));
         let (text, unread) = field_text(50030, Some("ñ".repeat(VALUE_CHARS)));
         assert_eq!((text.chars().count(), unread), (VALUE_CHARS, false));
+    }
+
+    #[test]
+    fn password_prompts_are_told_by_their_names() {
+        let named = |process: &str| ForegroundWindow {
+            hwnd: 1,
+            title: String::new(),
+            app: process.into(),
+            process: process.into(),
+            rect: Rect::default(),
+            aliases: Vec::new(),
+        };
+        for name in ["pinentry-gtk-2", "ssh-askpass", "gcr-prompter"] {
+            assert!(asks_a_password(&named(name)), "{name}");
+        }
+        assert!(!asks_a_password(&named("polybar")));
     }
 
     #[test]

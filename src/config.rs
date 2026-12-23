@@ -106,6 +106,8 @@ impl Default for VoiceConfig {
 pub struct GeminiConfig {
     /// Reads the screen and answers.
     pub model: String,
+    /// Chooses the steps of a task; empty, or when it cannot answer, `model` does.
+    pub do_model: String,
     /// Writes down what was said; when it cannot answer, `model` does.
     pub transcribe_model: String,
     /// Names and words to expect in what is said (apps, people, projects), as a hint.
@@ -116,6 +118,7 @@ impl Default for GeminiConfig {
     fn default() -> Self {
         Self {
             model: "gemini-3.5-flash-lite".into(),
+            do_model: String::new(),
             transcribe_model: "gemini-3.5-transcribe".into(),
             vocabulary: Vec::new(),
         }

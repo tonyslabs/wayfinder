@@ -1285,7 +1285,7 @@ pub fn render_caption(
 
 /// The longest a caption that waits for the user stays: longer than any wait, which ends by
 /// replacing it. Only a caption that nobody replaced is taken down by this.
-const WAITING_LIMIT: Duration = Duration::from_secs(120);
+const WAITING_LIMIT: Duration = Duration::from_secs(360);
 
 /// How long a caption stays on screen by itself. `None`: until it is replaced.
 fn time_on_screen(status: Status, text: &str) -> Option<Duration> {

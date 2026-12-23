@@ -65,6 +65,25 @@ Pause means it has not started, so click that button.";
 const NOT_THE_SIMILAR_ONE: &str = "Never choose a control only because its name resembles what \
 is asked (\"Expand tabs\" is not \"new tab\").";
 
+/// The front window was acted in only for being in front.
+const LOOK_FIRST: &str = "First find where what the task is about is: the window in front is only \
+in front, and may have nothing to do with it. When it belongs to another open window, switch to \
+it; when its app is not open, open it; never act in the window in front just because it is there.";
+
+/// Cookie banners and sign-ins stopped tasks.
+const THE_USERS_TO_DECIDE: &str = "A cookie or consent banner, a sign-in, a password, a captcha, \
+a permission or system prompt that is in the way is the user's to decide: use \"wait_user\" (never \
+accept, reject or sign in for them unless the task says which), with `text` one of cookies, \
+sign_in (passwords and verification codes too), captcha, permission or other, and in `name` a \
+control of that notice that goes away with it, when one is listed. The task goes on once it is \
+gone.";
+
+/// Left out of a prompt, with its action, when no picture of the screen may be asked for.
+const OVERVIEW_LISTED: &str = "\"overview\" shows you a picture of every monitor, only when the \
+titles listed do not tell which window has what the task needs; ";
+const OVERVIEW_PICTURED: &str = "\"overview\" shows you a picture of every monitor, to find the \
+window the task is about. ";
+
 /// Closes what a prompt says of the windows: the notes and the user's words come after it. All
 /// that comes from a window is on one line and in quotes, so nothing in it can pass for this line
 /// or for the user's.
@@ -456,8 +475,12 @@ impl Brain {
         notes: &[String],
         think: bool,
         may_finish: bool,
+        may_overview: bool,
     ) -> Result<(Step, Vec<Step>)> {
         let mut prompt = step_prompt(task, lang, snapshot, done, others, notes);
+        if !may_overview {
+            prompt = prompt.replace(OVERVIEW_LISTED, "");
+        }
         if may_finish {
             prompt.push_str(&format!(
                 " When the steps you give, `then` included, surely finish the task and what they \
@@ -493,8 +516,13 @@ impl Brain {
             )
         };
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","look","done","stop"]}},"name":{name},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{name},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","look","overview","wait_user","done","stop"]}},"name":{name},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{name},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
+        let schema = if may_overview {
+            schema
+        } else {
+            schema.replacen(r#""overview","#, "", 1)
+        };
         let content = self.chat_raw(
             &self.do_system,
             vec![Part::Text(prompt)],
@@ -520,14 +548,23 @@ impl Brain {
         others: &[String],
         notes: &[String],
         think: bool,
+        may_overview: bool,
     ) -> Result<Step> {
-        let prompt = screenshot_step_prompt(task, lang, window_title, done, others, notes);
+        let mut prompt = screenshot_step_prompt(task, lang, window_title, done, others, notes);
+        if !may_overview {
+            prompt = prompt.replace(OVERVIEW_PICTURED, "");
+        }
         // `reply` first, as in `next_step`: what the step is, in words, then the step.
-        let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","keys","press","switch","open","done","stop"]},"name":{"type":["string","null"]},"point":{"anyOf":[{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":2,"maxItems":2},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","point","text"]}"#;
+        let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","keys","press","switch","open","overview","wait_user","done","stop"]},"name":{"type":["string","null"]},"point":{"anyOf":[{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":2,"maxItems":2},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","point","text"]}"#;
+        let schema = if may_overview {
+            schema.to_string()
+        } else {
+            schema.replacen(r#""overview","#, "", 1)
+        };
         let content = self.chat_raw(
             &self.do_system,
             vec![Part::Png(png.to_vec()), Part::Text(prompt)],
-            schema,
+            &schema,
             if think { Room::Think } else { Room::Steps },
         )?;
         let mut step: Step = answer_in(&content)?;
@@ -537,6 +574,32 @@ impl Brain {
             .filter(|_| step.action == "click")
             .map(|[y, x]| [x, y]);
         Ok(step)
+    }
+
+    /// The step that finds where a task's things are, from a picture of every monitor: only
+    /// going somewhere, waiting for the user or ending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_from_screens(
+        &self,
+        task: &str,
+        lang: Language,
+        pngs: &[Vec<u8>],
+        done: &[String],
+        others: &[String],
+        notes: &[String],
+        think: bool,
+    ) -> Result<Step> {
+        let prompt = screens_step_prompt(task, lang, done, others, notes);
+        let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["switch","open","done","stop"]},"name":{"type":["string","null"]},"text":{"type":"string"}},"required":["reply","action","name","text"]}"#;
+        let mut parts: Vec<Part> = pngs.iter().map(|p| Part::Png(p.clone())).collect();
+        parts.push(Part::Text(prompt));
+        let content = self.chat_raw(
+            &self.do_system,
+            parts,
+            schema,
+            if think { Room::Think } else { Room::Steps },
+        )?;
+        answer_in(&content)
     }
 
     /// A reply in words about the window: what it shows, a meaning, a summary, a sum. `png` is a
@@ -686,15 +749,22 @@ impl Brain {
     fn chat_raw(&self, system: &str, user: Vec<Part>, schema: &str, room: Room) -> Result<String> {
         let gemini = self.gemini.clone();
         let (system, schema) = (system.to_string(), schema.to_string());
+        // The steps of a task may have a model of their own (`[gemini] do_model`).
+        let step = matches!(room, Room::Steps | Room::Think);
         let ask = move |dropped: &AtomicBool| {
-            gemini.answer(&Question {
+            let question = Question {
                 system: &system,
                 parts: &user,
                 schema: &schema,
                 max_tokens: room.max_tokens(),
                 think: room == Room::Think,
                 cancel: dropped,
-            })
+            };
+            if step {
+                gemini.answer_step(&question)
+            } else {
+                gemini.answer(&question)
+            }
         };
         match &self.cancel {
             None => ask(&AtomicBool::new(false)),
@@ -860,7 +930,7 @@ pub fn step_prompt(
          this window (a file onto a folder, a card into another column, a slider's thumb), only \
          when the task asks to move something by dragging or no other step can do it; \"switch\" goes to the \
          other open window named in `name` exactly as listed, when the task needs a window that \
-         is already open, and the next steps happen in it; \"look\" shows you a picture of the window, when what the task needs is not in the list; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
+         is already open (also one on another desktop), and the next steps happen in it; \"look\" shows you a picture of the window, when what the task needs is not in the list; {OVERVIEW_LISTED}\"wait_user\" leaves the screen to the user; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
          \"Settings\", \"Notepad\"), when the task needs an app that is not open yet, and the next \
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
          when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\", \"add\" and \"drag\" \
@@ -871,6 +941,7 @@ pub fn step_prompt(
          `action` (click, type, add, keys, press or scroll), `name` and `text` as above; [] when the \
          next step depends on what this one shows. After them you see the window again and say \
          \"done\" only when it shows the result the user asked for. \
+         {LOOK_FIRST} {THE_USERS_TO_DECIDE} \
          {DONE_MEANS_SEEN} {BEHIND_A_MENU_LIST} {NOT_THE_SIMILAR_ONE} Write `reply` first, in {}: for a step, a few words on what you do \
          now (for a step that sends a message or a mail, say to whom: it is read back to the user \
          before it goes); for \"done\" or \"stop\", the result or the reason.",
@@ -916,9 +987,41 @@ pub fn screenshot_step_prompt(
          task is finished; \"stop\" when it cannot be done. `point` is null except for \
          \"click\"; `name` is null except for \"click\" and \"switch\". When you do not see what the \
          task needs, \"stop\" and say so: never click something that only looks like it. \
+         {OVERVIEW_PICTURED}\
+         {LOOK_FIRST} {THE_USERS_TO_DECIDE} \
          {DONE_MEANS_SEEN} {BEHIND_A_MENU_IMAGE} \
          Write `reply` first, in {}: for a step, a few words on what you click or do now (it is \
          shown before it is done); for \"done\" or \"stop\", the result or the reason.",
+        lang.name()
+    ));
+    out
+}
+
+/// The prompt for `Brain::step_from_screens`.
+pub fn screens_step_prompt(
+    task: &str,
+    lang: Language,
+    done: &[String],
+    others: &[String],
+    notes: &[String],
+) -> String {
+    let mut out = String::from(
+        "These are pictures of each of the user's monitors. Windows that may not be shown are \
+         black.\n",
+    );
+    out.push_str(&others_block(others));
+    out.push_str(&data_block(notes));
+    out.push_str(&done_block(done));
+    out.push_str(WINDOWS_END);
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!("\nTask: {task}\n"));
+    out.push_str(&done_count(done));
+    out.push_str(&format!(
+        "Find where what the task is about is. `action`: \"switch\" goes to the open window named \
+         in `name` exactly as listed; \"open\" starts the app named in `text`; \"done\" when \
+         the pictures show the task is finished; \"stop\" when it cannot be done. Otherwise `name` \
+         is null. After a switch or an open you see that window's controls; a notice that is the user's to \
+         deal with is waited for from its window, so switch to it. {LOOK_FIRST} {DONE_MEANS_SEEN} Write `reply` first, in {}: a few words.",
         lang.name()
     ));
     out
@@ -1364,7 +1467,7 @@ mod tests {
             .unwrap();
         assert_eq!(answer.target, Target::Point { x: 812, y: 108 });
         let step = brain
-            .step_from_screenshot("do", lang, "t", &[1], &[], &[], &[], false)
+            .step_from_screenshot("do", lang, "t", &[1], &[], &[], &[], false, true)
             .unwrap();
         assert_eq!(step.point, Some([812, 108]));
     }

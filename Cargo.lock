@@ -2855,6 +2855,7 @@ dependencies = [
  "toml_edit",
  "tract-onnx",
  "ureq",
+ "wayfinder",
  "x11rb",
  "zbus",
 ]

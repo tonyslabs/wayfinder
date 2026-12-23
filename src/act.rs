@@ -173,7 +173,7 @@ pub const NO_TERMINALS: &str = "Wayfinder never types into a terminal";
 /// Whether anything may be done in `window` at all: a terminal is not even clicked in (a
 /// middle click pastes, and a menu item runs).
 pub fn may_act(window: &crate::uia::ForegroundWindow) -> Result<()> {
-    if !window.is_identified() || window.is_remote_viewer() {
+    if !window.is_identified() || window.is_remote_viewer() || window.is_desktop() {
         bail!(NOT_THIS_WINDOW);
     }
     if window.is_terminal() {

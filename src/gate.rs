@@ -55,6 +55,14 @@ fn tell(signal: Signal) {
 const GATE_OFF: u8 = 0;
 const GATE_RUN: u8 = 1;
 const GATE_CONFIRM: u8 = 2;
+/// The user has the screen (cookies, a sign-in): nothing they do pauses or answers anything.
+const GATE_WAIT: u8 = 3;
+/// When the user last did something.
+static LAST_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn touched() {
+    *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
 /// A physical mouse movement farther than this from where the run started pauses it.
@@ -204,6 +212,24 @@ impl Gate for TaskGate {
         }
     }
 
+    fn hand_over(&self, on: bool) {
+        if on {
+            *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            GATE.store(GATE_WAIT, Ordering::Relaxed);
+        } else {
+            MOVED_ONLY.store(false, Ordering::Relaxed);
+            remember_origin();
+            GATE.store(GATE_RUN, Ordering::Relaxed);
+        }
+    }
+
+    fn still_for(&self) -> Option<Duration> {
+        LAST_INPUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|at| at.elapsed())
+    }
+
     fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation {
         flags.confirm.store(0, Ordering::Relaxed);
         CONFIRM_HAS_RECT.store(rect.is_some(), Ordering::Relaxed);
@@ -267,6 +293,7 @@ pub fn gate_mouse(mouse: Mouse) {
         }
         return;
     }
+    touched();
     // Shift held through a click or the wheel was not a tap.
     let wheel = mouse.kind == MouseKind::Wheel;
     if button || wheel {
@@ -430,6 +457,7 @@ pub fn key_event(press: KeyPress) {
         return;
     }
     let vk = u32::from(press.key);
+    touched();
     if press.key != act::VK_ESCAPE.0 && press.down {
         gate_key(vk, from);
     }

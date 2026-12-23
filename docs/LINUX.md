@@ -91,7 +91,7 @@ wayfinder-cli do "escribe Ana en el campo Nombre" --window Brave
 wayfinder-cli run          # Ctrl+Alt+Space y «hazlo …»; `do_hotkey` hace la tarea sin decirlo
 wayfinder                  # residente, sin bandeja; `wayfinder --quit` lo cierra
 ```
-Durante una tarea: Esc la cancela; un clic, la rueda, mover el ratón o una tecla la pausan; el atajo la reanuda. Solo actúa si la petición empieza por «hazlo» / "do it" o llega por `do_hotkey`; todo lo demás señala o explica (también «enséñame…»; el ajuste «obey» ya no tiene efecto). Lo hablado se muestra antes de hacerlo: ahí mover el ratón no cuenta, pero un clic o una tecla sí pausan.
+Durante una tarea: Esc la cancela; un clic, la rueda, mover el ratón o una tecla la pausan (salvo mientras te toca a ti, ver «Avisos que te tocan»); el atajo la reanuda. Solo actúa si la petición empieza por «hazlo» / "do it" o llega por `do_hotkey`; todo lo demás señala o explica (también «enséñame…»; el ajuste «obey» ya no tiene efecto). Lo hablado se muestra antes de hacerlo: ahí mover el ratón no cuenta, pero un clic o una tecla sí pausan.
 
 ### Puerta de seguridad
 - Sin vigilancia de teclado y ratón (XInput2 raw) no se ejecuta nada, y se comprueba antes de cada paso.
@@ -120,3 +120,38 @@ Durante una tarea: Esc la cancela; un clic, la rueda, mover el ratón o una tecl
 Pruebas: `tests/act.rs` monta su propio Xvfb, bspwm, picom y D-Bus (no usa el `DISPLAY` heredado).
 
 Antes de activar la confirmación por voz (5b): no preguntar por un Enter cuyo campo de búsqueda no se pudo leer, y el segundo «sí» (tras Shift o el nombre) debe revalidar campo y foco como el primero.
+
+## Tareas: cualquier ventana, avisos y voz (2026-12-23)
+
+### Sin depender del foco
+- La tarea recibe hasta 20 ventanas, también las de `_NET_CLIENT_LIST` que están en otros escritorios, y puede ir a ellas con `switch` (`_NET_ACTIVE_WINDOW`; bspwm cambia de escritorio con `ignore_ewmh_focus false`). Bloqueadas y privadas tampoco se listan estando ocultas.
+- Puede empezar con una terminal delante o con el escritorio vacío: ahí no se lee ni se hace nada, solo `switch`, `open` u `overview`. Con `capture_terminals = true` la imagen de una terminal sí puede enviarse (la de esa ventana y las de los monitores); nunca se escribe en ella.
+- «Escritorio vacío» es solo cuando el foco está en la raíz. Si no se sabe quién tiene el teclado (error de X, foco `None` o `PointerRoot`, foco sin resolver), o hay en pantalla un diálogo de contraseña (`pinentry`, `ssh-askpass`, `gcr-prompter`, polkit), no se abre el micrófono. Tampoco si en el escritorio vacío se ve una ventana bloqueada, privada o sin identificar.
+- **Dato que se envía a Google:** si los títulos no bastan, el modelo pide `overview` y recibe una captura de cada monitor, con las ventanas bloqueadas, privadas, sin identificar y terminales en negro (el mismo camino que «¿qué tengo abierto?»). Se avisa en pantalla, como mucho 2 veces por tarea (sin contar las que interrumpas) y nunca en lecciones; desde esas capturas solo se admite `switch`, `open`, terminar o parar.
+
+### Avisos que te tocan (`wait_user`)
+- Cookies, inicio de sesión, captcha, permisos u otro: el modelo solo elige la categoría y el texto es de Wayfinder. Espera hasta 5 minutos; tus clics y teclas ahí no pausan ni confirman nada. Esc cancela; el atajo significa «ya está, sigue». Como mucho 5 veces por tarea, y solo desde una ventana en la que se puede actuar.
+- Sigue cuando el control que señaló el modelo ya no está y llevas 2 s quieto. Sin control señalado, además tienes que haber tocado algo: que cambie solo el título o el contenido no basta. En inicio de sesión y captcha, la quietud nunca basta: hace falta que desaparezca el control señalado (y el campo de contraseña) o el atajo.
+- Si el aviso se va sin que toques nada, el historial dice que desapareció, no que lo resolviste.
+- Después de un `wait_user`, los botones de iniciar sesión o continuar cuentan como paso con riesgo salvo que tu petición los nombre.
+- Las pausas y los pasos con riesgo también esperan 5 minutos.
+- Paso con riesgo y eliges otra cosa: si en 6 s el control desaparece y la ventana sigue delante con el mismo título, la tarea replanifica sin dar el paso por hecho; si no, se para. Tu clic en otra cosa nunca cuenta como sí.
+
+### Sin cubrir
+- En un inicio de sesión de dos pasos (correo y luego código), la tarea puede seguir a los 2 s de quietud y leer el código a medio escribir; el campo de contraseña solo se reconoce por su nombre.
+- Aceptar un aviso antes de que Wayfinder pida el `wait_user` deja la tarea en pausa: no se reanuda sola, porque no hay forma segura de distinguirlo de que hayas tomado el control. Di «sigue».
+- La pregunta del paso con riesgo sigue en pantalla hasta tu clic aunque el control desaparezca solo.
+- Que un control «ya no esté» no distingue entre que rechazaste el aviso y que la página cambió sin cambiar de título.
+- Las ventanas de incógnito de otros escritorios aparecen con su título como las demás, salvo que estén en `private` o `blocked_windows`.
+- Un diálogo de contraseña de otro programa que capture el teclado sin tener el foco no se reconoce.
+- Una ventana de otro escritorio no se puede leer ni capturar hasta ir a ella. Las ocultas con `bspc node -g hidden` se listan pero no vienen al frente.
+- `wait_user` y los pasos con riesgo se prueban en `tests/act/tasks.rs` con un modelo simulado y entrada XTEST: falta la mano real.
+
+### Modelo de los pasos
+- `[gemini] do_model` (vacío: `model`). Ante 404, 429, 5xx o 20 s sin respuesta contesta `model`, sin reintentar antes, y `do_model` descansa 60 s.
+
+### Voz
+- Con un micrófono en un solo canal de una interfaz (USB Audio CODEC), el canal vacío se descarta si queda 6 dB por debajo del otro (sin contar su componente continua ni chasquidos); antes se promediaban y la voz perdía 6 dB.
+- Voz baja: se amplifica hasta 24 dB hacia -20 dBFS, solo si está 10 dB sobre el fondo, sin saturar. El umbral mínimo de voz bajó de -50 a -55 dBFS, el fin de frase pasó de 0,9 a 1,3 s de silencio y se guardan 0,5 s antes de la primera sílaba.
+- El log dice por petición el micrófono, nivel de voz, fondo y nivel de cada canal en dBFS. `wayfinder-cli listen --keep archivo.wav` guarda lo grabado (16 kHz mono, antes de amplificar, 0600) y muestra lo entendido.
+- Sin probar con el micrófono real.

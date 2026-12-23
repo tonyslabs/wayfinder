@@ -48,6 +48,8 @@ blur-background-exclude = [ "class_g = 'Wayfinder'" ];
 fade-exclude = [ "class_g = 'Wayfinder'" ];
 ```
 
+Una tarea no depende de la ventana que tengas delante: busca la que hace falta (aunque esté en otro escritorio) o abre la app. Ante un aviso de cookies, un inicio de sesión o un captcha te dice qué hacer y espera hasta cinco minutos: sigue cuando lo resuelves, o al pulsar el atajo. Si no te entiende bien, `wayfinder-cli listen --keep prueba.wav` guarda lo grabado y muestra lo que entendió.
+
 Más órdenes y límites en `docs/LINUX.md`.
 
 ## Privacidad
@@ -57,6 +59,7 @@ Se envían a Google:
 - el audio de cada petición hablada;
 - de la ventana por la que preguntas: su título, los nombres y textos de sus controles y, si hace falta, una captura;
 - si preguntas por todo («¿qué tengo abierto?», «toda la pantalla», «mis ventanas»): una captura de cada monitor, el texto de hasta cuatro ventanas y los títulos de hasta ocho más;
+- al hacer una tarea: la petición, la ventana en la que trabaja (como arriba), los títulos de hasta veinte ventanas abiertas (también de otros escritorios) y, si con eso no sabe dónde está lo que pides, una captura de cada monitor;
 - tus preferencias guardadas, lo aprendido de tus clics y correcciones, y las preguntas y respuestas de los últimos minutos.
 
 Las ventanas bloqueadas, privadas o sin identificar y los visores remotos no se envían (en las capturas de monitor salen en negro); los gestores de contraseñas habituales vienen bloqueados. Las terminales no se capturan salvo que actives `capture_terminals`. En la capa gratuita, Google puede usar lo que envíes para mejorar sus productos.

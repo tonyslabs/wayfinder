@@ -22,6 +22,8 @@ pub const RATE: u32 = 16_000;
 pub struct Recorder {
     _stream: Option<cpal::Stream>,
     buffer: Arc<Mutex<Vec<f32>>>,
+    /// How the channels are put together, and how loud each has been.
+    mix: Arc<Mutex<Mix>>,
     rate: u32,
     /// The microphone's name as Windows gives it (empty for a file played as the microphone).
     name: String,
@@ -40,11 +42,12 @@ impl Recorder {
             static TURN: AtomicUsize = AtomicUsize::new(0);
             let files: Vec<&str> = list.split(';').filter(|f| !f.trim().is_empty()).collect();
             let path = files[TURN.fetch_add(1, Ordering::Relaxed) % files.len().max(1)].trim();
-            let (samples, rate) = read_wav(Path::new(path))?;
+            let (samples, rate, mix) = read_wav_mixed(Path::new(path))?;
             log::info!("playing {path} as the microphone");
             return Ok(Self {
                 _stream: None,
                 buffer: Arc::new(Mutex::new(Vec::new())),
+                mix: Arc::new(Mutex::new(mix)),
                 rate,
                 name: String::new(),
                 fake: Some((samples, Instant::now())),
@@ -77,24 +80,29 @@ impl Recorder {
         let rate = supported.sample_rate();
         let config = supported.config();
         let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 20)));
-        let sink = buffer.clone();
+        let mix = Arc::new(Mutex::new(Mix::new(rate)));
+        let (sink, mixer) = (buffer.clone(), mix.clone());
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 config,
-                move |data: &[f32], _: &_| push(&sink, data, channels, |s| s),
+                move |data: &[f32], _: &_| push(&sink, &mixer, data, channels, |s| s),
                 on_error,
                 None,
             )?,
             cpal::SampleFormat::I16 => device.build_input_stream(
                 config,
-                move |data: &[i16], _: &_| push(&sink, data, channels, |s| s as f32 / 32768.0),
+                move |data: &[i16], _: &_| {
+                    push(&sink, &mixer, data, channels, |s| s as f32 / 32768.0)
+                },
                 on_error,
                 None,
             )?,
             cpal::SampleFormat::I32 => device.build_input_stream(
                 config,
                 move |data: &[i32], _: &_| {
-                    push(&sink, data, channels, |s| s as f32 / 2_147_483_648.0)
+                    push(&sink, &mixer, data, channels, |s| {
+                        s as f32 / 2_147_483_648.0
+                    })
                 },
                 on_error,
                 None,
@@ -102,7 +110,9 @@ impl Recorder {
             cpal::SampleFormat::U16 => device.build_input_stream(
                 config,
                 move |data: &[u16], _: &_| {
-                    push(&sink, data, channels, |s| (s as f32 - 32768.0) / 32768.0)
+                    push(&sink, &mixer, data, channels, |s| {
+                        (s as f32 - 32768.0) / 32768.0
+                    })
                 },
                 on_error,
                 None,
@@ -113,6 +123,7 @@ impl Recorder {
         Ok(Self {
             _stream: Some(stream),
             buffer,
+            mix,
             rate,
             name,
             fake: None,
@@ -126,6 +137,11 @@ impl Recorder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The level of each channel of what was recorded so far, in dBFS.
+    pub fn channel_levels(&self) -> Vec<f32> {
+        self.mix.lock().unwrap_or_else(|e| e.into_inner()).levels()
     }
 
     /// Whether another microphone should be recording instead of this one. With none named in
@@ -233,12 +249,146 @@ pub fn is_hands_free(device: &str) -> bool {
     })
 }
 
-fn push<T: Copy>(sink: &Mutex<Vec<f32>>, data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) {
-    let mut buffer = sink.lock().unwrap();
-    for frame in data.chunks(channels.max(1)) {
-        let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
-        buffer.push(sum / frame.len() as f32);
+fn push<T: Copy>(
+    sink: &Mutex<Vec<f32>>,
+    mix: &Mutex<Mix>,
+    data: &[T],
+    channels: usize,
+    to_f32: impl Fn(T) -> f32,
+) {
+    let data: Vec<f32> = data.iter().map(|&s| to_f32(s)).collect();
+    let mut mix = mix.lock().unwrap_or_else(|e| e.into_inner());
+    mix.push(&data, channels, &mut sink.lock().unwrap());
+}
+
+/// A channel this far (in power: 6 dB) under the loudest one is left out of the mix.
+const EMPTY_CHANNEL: f64 = 4.0;
+/// What is left of a channel's loudness after each window, so an old noise is forgotten.
+const FORGET: f64 = 0.999;
+/// A channel's loudness is taken in windows this long (seconds), each without its mean: a
+/// constant offset is not sound.
+const WINDOW: f64 = 0.02;
+/// The start of a recording says nothing of its channels: a plug or a switch clicks there.
+const SETTLE: f64 = 0.15;
+/// A channel is as loud as what it holds for this many windows in a row: a click is shorter.
+const SUSTAINED: usize = 3;
+
+/// What one channel has shown so far.
+#[derive(Debug, Default, Clone)]
+struct Channel {
+    /// The window being filled: the sum of its samples and of their squares.
+    sum: f64,
+    squares: f64,
+    /// The energy of the last whole windows.
+    last: VecDeque<f64>,
+    /// The loudest it has held lately (mean square).
+    loud: f64,
+    /// All of it: the sum of squares, for the log.
+    all: f64,
+}
+
+/// Puts the channels of a microphone together. A USB interface gives two with the microphone
+/// plugged into one: averaging both would halve the voice and add the other's noise, so a
+/// channel much softer than the loudest one is left out.
+#[derive(Debug)]
+struct Mix {
+    channels: Vec<Channel>,
+    frames: u64,
+    /// Frames in a window, and left out at the start.
+    window: u64,
+    settle: u64,
+}
+
+impl Mix {
+    fn new(rate: u32) -> Self {
+        Self {
+            channels: Vec::new(),
+            frames: 0,
+            window: ((f64::from(rate) * WINDOW) as u64).max(1),
+            settle: (f64::from(rate) * SETTLE) as u64,
+        }
     }
+
+    fn push(&mut self, data: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let channels = channels.max(1);
+        if data.len() < channels {
+            return;
+        }
+        self.channels.resize(channels, Channel::default());
+        for frame in data.chunks_exact(channels) {
+            let heard = self.frames >= self.settle;
+            self.frames += 1;
+            let whole = heard && (self.frames - self.settle).is_multiple_of(self.window);
+            for (channel, &sample) in self.channels.iter_mut().zip(frame) {
+                let sample = f64::from(sample);
+                channel.all += sample * sample;
+                if heard {
+                    channel.sum += sample;
+                    channel.squares += sample * sample;
+                }
+                if whole {
+                    let n = self.window as f64;
+                    let mean = channel.sum / n;
+                    channel.last.push_back(channel.squares / n - mean * mean);
+                    (channel.sum, channel.squares) = (0.0, 0.0);
+                    channel.loud *= FORGET;
+                    if channel.last.len() > SUSTAINED {
+                        channel.last.pop_front();
+                    }
+                    if channel.last.len() == SUSTAINED {
+                        let held = channel.last.iter().copied().fold(f64::MAX, f64::min);
+                        channel.loud = channel.loud.max(held);
+                    }
+                }
+            }
+        }
+        let most = self.channels.iter().map(|c| c.loud).fold(0.0, f64::max);
+        let used: Vec<usize> = (0..channels)
+            .filter(|&c| self.channels[c].loud * EMPTY_CHANNEL >= most)
+            .collect();
+        out.extend(
+            data.chunks_exact(channels)
+                .map(|frame| used.iter().map(|&c| frame[c]).sum::<f32>() / used.len() as f32),
+        );
+    }
+
+    fn levels(&self) -> Vec<f32> {
+        self.channels
+            .iter()
+            .map(|c| (10.0 * (c.all / self.frames.max(1) as f64 + 1e-18).log10()) as f32)
+            .collect()
+    }
+}
+
+/// The level a soft voice is brought up to, in dBFS (that of its loudest tenth).
+const VOICE_TARGET: f32 = -20.0;
+/// The most it is amplified, in dB.
+const MOST_GAIN: f32 = 24.0;
+/// A voice has to be this far over the room (dB): noise alone is not amplified.
+const OVER_ROOM: f32 = 10.0;
+/// Where the peaks stay under, in dBFS.
+const PEAK: f32 = -1.0;
+
+/// Amplifies a soft voice before it is sent; says by how many dB. `voice` and `floor` are the
+/// levels the detector found (see `Vad`); with no voice nothing is changed.
+pub fn normalize(samples: &mut [f32], voice: Option<f32>, floor: Option<f32>) -> f32 {
+    let Some(voice) = voice else {
+        return 0.0;
+    };
+    if floor.is_some_and(|floor| voice - floor < OVER_ROOM) || samples.is_empty() {
+        return 0.0;
+    }
+    // All but the loudest thousandth: one click must not keep a soft voice soft.
+    let mut sizes: Vec<f32> = samples.iter().map(|s| s.abs()).collect();
+    let at = (sizes.len() - 1) * 999 / 1000;
+    let (_, peak, _) = sizes.select_nth_unstable_by(at, f32::total_cmp);
+    let room = PEAK - 20.0 * (*peak + 1e-9).log10();
+    let gain = (VOICE_TARGET - voice).min(MOST_GAIN).min(room).max(0.0);
+    let by = 10f32.powf(gain / 20.0);
+    for s in samples {
+        *s = (*s * by).clamp(-1.0, 1.0);
+    }
+    gain
 }
 
 /// What the voice-activity detector says after each chunk.
@@ -259,12 +409,15 @@ const ROOM_FRAMES: usize = 150;
 const RUN: usize = 3;
 /// Over this level (dBFS) the room is not quiet: something plays, or a fan is on.
 const LOUD_ROOM: f32 = -50.0;
+/// Nothing softer (dBFS) is taken for speech. A microphone with little gain gives a voice
+/// close to it.
+const QUIETEST_VOICE: f32 = -55.0;
 /// How far under the voice (dB) a sound is still taken for it: a sentence's end is softer than
 /// its start.
 const VOICE_RANGE: f32 = 12.0;
 
 /// An energy-based voice-activity detector. It follows the room's noise floor and calls a
-/// 20 ms frame speech when it is 10 dB above that floor (and above -50 dBFS).
+/// 20 ms frame speech when it is 10 dB above that floor (and above -55 dBFS).
 ///
 /// The request is over after `end_silence` without speech. Over music that would never come, or
 /// come too soon, so there:
@@ -359,7 +512,7 @@ impl Vad {
         let near = self
             .voice_db()
             .is_some_and(|voice| db > voice - VOICE_RANGE);
-        if db > (floor + 10.0).max(-50.0) {
+        if db > (floor + 10.0).max(QUIETEST_VOICE) {
             self.speech_run += 1;
             self.silence_run = 0;
             self.voice[(db + 100.0).clamp(0.0, 99.0) as usize] += 1;
@@ -393,7 +546,7 @@ impl Vad {
 
     /// The level of the voice so far, in dBFS: what its loudest tenth is over. `None` before any
     /// speech.
-    fn voice_db(&self) -> Option<f32> {
+    pub fn voice_db(&self) -> Option<f32> {
         let frames: u32 = self.voice.iter().sum();
         let mut louder = (frames / 10).max(4).min(frames.checked_sub(1)?);
         for (level, &count) in self.voice.iter().enumerate().rev() {
@@ -610,11 +763,16 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
 
 /// Reads a 16-bit PCM WAV file (any rate, mono or stereo) as mono samples and its rate.
 pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let (samples, rate, _) = read_wav_mixed(path)?;
+    Ok((samples, rate))
+}
+
+fn read_wav_mixed(path: &Path) -> Result<(Vec<f32>, u32, Mix)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     parse_wav(&bytes).with_context(|| format!("{} is not a 16-bit PCM WAV file", path.display()))
 }
 
-fn parse_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
+fn parse_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32, Mix)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         bail!("no RIFF/WAVE header");
     }
@@ -636,18 +794,15 @@ fn parse_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
             if bits != 16 || channels == 0 {
                 bail!("{bits}-bit audio with {channels} channels");
             }
-            let samples: Vec<f32> = body
-                .chunks(2 * channels as usize)
-                .filter(|frame| frame.len() == 2 * channels as usize)
-                .map(|frame| {
-                    let sum: f32 = frame
-                        .chunks(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-                        .sum();
-                    sum / channels as f32
-                })
+            let all: Vec<f32> = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
                 .collect();
-            return Ok((samples, rate));
+            let (mut mix, mut samples) = (Mix::new(rate), Vec::new());
+            mix.push(&all, channels as usize, &mut samples);
+            return Ok((samples, rate, mix));
         }
         pos += 8 + len + (len & 1);
     }
@@ -829,6 +984,93 @@ mod tests {
     }
 
     #[test]
+    fn a_click_or_an_offset_on_the_empty_channel_does_not_leave_the_voice_out() {
+        let voice = tone(300.0, RATE, 2.0, 0.1);
+        for (offset, clicks) in [(0.0, true), (0.3, false), (0.3, true)] {
+            let mut other = noise(RATE, 2.0, 0.002);
+            for s in &mut other {
+                *s += offset;
+            }
+            if clicks {
+                // As the stream opens, and again later on.
+                for at in [100, RATE as usize] {
+                    other[at..at + 200].fill(1.0);
+                }
+            }
+            let (mut mix, mut out) = (Mix::new(RATE), Vec::new());
+            // In blocks, as a device gives them.
+            for (v, o) in voice.chunks(441).zip(other.chunks(441)) {
+                let block: Vec<f32> = o.iter().zip(v).flat_map(|(&o, &v)| [o, v]).collect();
+                mix.push(&block, 2, &mut out);
+            }
+            let late = RATE as usize / 2;
+            assert!(
+                (rms(&out[late..]) - rms(&voice[late..])).abs() < 0.002,
+                "offset {offset}, clicks {clicks}: {}",
+                rms(&out[late..])
+            );
+        }
+    }
+
+    #[test]
+    fn a_microphone_on_one_channel_keeps_its_level() {
+        let voice = tone(300.0, RATE, 1.0, 0.1);
+        let empty = noise(RATE, 1.0, 0.002);
+        for left in [true, false] {
+            // A 16-bit stereo WAV with the voice on one side and hiss on the other.
+            let mut bytes = wav(&[]);
+            bytes[22] = 2;
+            let data: Vec<u8> = voice
+                .iter()
+                .zip(&empty)
+                .flat_map(|(&v, &e)| if left { [v, e] } else { [e, v] })
+                .flat_map(|s| ((s * 32767.0) as i16).to_le_bytes())
+                .collect();
+            bytes[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            bytes.extend(data);
+            let (mono, _, mix) = parse_wav(&bytes).unwrap();
+            assert!((rms(&mono) - rms(&voice)).abs() < 0.002, "{}", rms(&mono));
+            let levels = mix.levels();
+            assert!(
+                (levels[usize::from(!left)] - -23.0).abs() < 1.0,
+                "{levels:?}"
+            );
+            assert!(levels[usize::from(left)] < -55.0, "{levels:?}");
+        }
+        // Both sides of a stereo microphone are averaged.
+        let both: Vec<f32> = voice.iter().flat_map(|&v| [v, v * 0.8]).collect();
+        let (mut mix, mut out) = (Mix::new(RATE), Vec::new());
+        mix.push(&both, 2, &mut out);
+        assert!((rms(&out) - rms(&voice) * 0.9).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_soft_voice_is_amplified_and_noise_is_not() {
+        let mut soft = tone(300.0, RATE, 1.0, 0.01);
+        assert!((normalize(&mut soft, Some(-43.0), Some(-70.0)) - 23.0).abs() < 0.1);
+        assert!((rms(&soft) - 0.1).abs() < 0.01);
+        let mut far = tone(300.0, RATE, 1.0, 0.001);
+        assert_eq!(normalize(&mut far, Some(-63.0), Some(-90.0)), MOST_GAIN);
+        let hiss = noise(RATE, 1.0, 0.002);
+        let mut same = hiss.clone();
+        assert_eq!(normalize(&mut same, Some(-58.0), Some(-62.0)), 0.0);
+        assert_eq!(normalize(&mut same, None, Some(-62.0)), 0.0);
+        assert_eq!(same, hiss);
+        // Never into clipping.
+        let mut peaky = tone(300.0, RATE, 1.0, 0.7);
+        normalize(&mut peaky, Some(-30.0), Some(-70.0));
+        assert!(peaky.iter().all(|s| s.abs() <= 0.9));
+    }
+
+    #[test]
+    fn short_pauses_do_not_cut_a_request() {
+        let said = [pause(0.3), talk(1.5, -30.0), pause(1.1), talk(1.0, -30.0)];
+        let vad = Vad::new(VAD_RATE, Duration::from_millis(1300));
+        let end = ends(vad, &over(&quiet(10.0), &said)).unwrap();
+        assert!((4.9..6.0).contains(&end), "{end}");
+    }
+
+    #[test]
     fn a_pause_does_not_end_a_request() {
         let said = [
             pause(0.3),
@@ -934,7 +1176,7 @@ mod tests {
         let samples = tone(440.0, RATE, 0.1, 0.5);
         let bytes = wav(&samples);
         assert_eq!(bytes.len(), 44 + samples.len() * 2);
-        let (back, rate) = parse_wav(&bytes).unwrap();
+        let (back, rate, _) = parse_wav(&bytes).unwrap();
         assert_eq!(rate, RATE);
         assert_eq!(back.len(), samples.len());
         assert!((back[100] - samples[100]).abs() < 1e-3);

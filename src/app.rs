@@ -537,7 +537,8 @@ fn start_request(mode: Mode) -> bool {
     if LOCK.get().locked {
         return false; // a name heard just before
     }
-    let window = match uia::foreground_window() {
+    // On an empty desktop too: a task can switch to a window or open an app from there.
+    let window = match uia::front_or_desktop() {
         Ok(w) => w,
         Err(e) => {
             warn!("no window to work on: {e:#}");

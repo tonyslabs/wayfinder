@@ -15,7 +15,7 @@
 //!
 //! Esc cancels at any point: it sets `Flags::cancel`, which every wait here checks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,7 +70,7 @@ fn task_to_do(text: &str, mode: Mode) -> Option<String> {
 }
 
 /// Silence after speech that ends the request.
-const END_SILENCE: Duration = Duration::from_millis(900);
+const END_SILENCE: Duration = Duration::from_millis(1300);
 /// With no speech at all for this long, there is no request.
 const NO_SPEECH: Duration = Duration::from_secs(6);
 /// The longest a spoken reply's caption waits for its voice.
@@ -78,7 +78,7 @@ const CAPTION_WAIT: Duration = Duration::from_secs(6);
 /// How long a tap asked for may take to open: the listener opens it with the next sound it reads.
 const TAP_OPENS: Duration = Duration::from_millis(300);
 /// Audio kept before the moment speech was detected, so the first syllable is not cut.
-const LEAD_IN_SECONDS: f32 = 0.3;
+const LEAD_IN_SECONDS: f32 = 0.5;
 /// How long after an answer "no, …" corrects it.
 const CORRECTION_WINDOW: Duration = Duration::from_secs(120);
 /// How long a command said without "hazlo" is shown before it is carried out.
@@ -329,6 +329,8 @@ pub struct Assistant {
     pub journal: Journal,
     /// The user's side of "do it"; the terminal has none.
     pub gate: Arc<dyn Gate>,
+    /// Where the next recording is also written, when asked to (`listen --keep`).
+    keep: RefCell<Option<PathBuf>>,
     /// The gate can wait for the user's own click or key.
     pub can_confirm: bool,
     /// Shared with the wake-word listener, when there is one: a request started by a name reads
@@ -428,6 +430,7 @@ impl Assistant {
             resident: false,
             lessons: Lessons::load(),
             journal,
+            keep: RefCell::new(None),
             gate: Arc::new(NoGate),
             can_confirm: false,
             wake: None,
@@ -586,6 +589,16 @@ impl Assistant {
             _ => return,
         };
         self.conversation.add(app, request, &reply, kind, private);
+    }
+
+    /// Writes the next recording to `path` (a new file), to find out why it is not understood.
+    pub fn keep_recording(&mut self, path: PathBuf) {
+        self.keep.replace(Some(path));
+    }
+
+    /// What the last request was heard as, once.
+    pub fn take_heard(&mut self) -> Option<String> {
+        self.heard.take()
     }
 
     /// A typed task for `window` (the terminal's `do`), behind the same gate as a spoken one.
@@ -795,6 +808,14 @@ impl Assistant {
         if self.saw_private.get() {
             return Ok(Outcome::Private);
         }
+        // An empty desktop says nothing of what else shows.
+        if window.is_desktop() && !self.may_hear() {
+            return Ok(if self.saw_private.get() {
+                Outcome::Private
+            } else {
+                Outcome::Blocked
+            });
+        }
         let anchor = Some(window.rect);
         let ui = strings::interface(&self.config.ui_language);
         // A missing key is told before the user speaks.
@@ -822,19 +843,26 @@ impl Assistant {
         // The user talked for a while: the window may be another page by now, or another one
         // in front. Nothing said goes out over a window that must not be looked at.
         let now = screen::current(&window);
-        let front = uia::foreground_window().ok();
-        // With no window left to look at, there is no telling what was said over.
-        if now.is_none() && front.is_none() {
+        let front = uia::front_or_desktop().ok();
+        // With no window left to look at, there is no telling what was said over: an empty
+        // desktop only counts when the request started on one.
+        let empty = front.as_ref().is_none_or(|f| f.is_desktop());
+        if (window.is_desktop() && front.is_none()) || (now.is_none() && empty) {
             return Ok(Outcome::Private);
         }
-        for w in now.iter().chain(&front) {
-            if self.blocked(w) {
-                return Ok(Outcome::Blocked);
-            }
-            if self.is_private(w) {
-                self.saw_private.set(true);
-                return Ok(Outcome::Private);
-            }
+        let shown = match &front {
+            Some(f) if f.is_desktop() => match shown_on_an_empty_desktop() {
+                Some(shown) => shown,
+                None => return Ok(Outcome::Private),
+            },
+            _ => Vec::new(),
+        };
+        if let Some(refusal) = self.refusal_over(now.iter().chain(&front).chain(&shown)) {
+            return Ok(refusal);
+        }
+        // Nor when it cannot be told who has the keyboard (a password prompt, say).
+        if front.is_none() {
+            return Ok(Outcome::Private);
         }
 
         phase(Phase::Thinking);
@@ -921,6 +949,11 @@ impl Assistant {
                 (task, lang)
             };
             return self.do_task(&task, lang, window, flags, phase, DoAs::Spoken);
+        }
+
+        // With no window in front there is nothing to point at or explain.
+        if window.is_desktop() && !intent::wants_screen(&text) {
+            return Ok(Outcome::NoTask);
         }
 
         // "No, it's in the View menu" right after an answer in the same window: ask the same
@@ -1151,8 +1184,10 @@ impl Assistant {
         let others = uia::open_windows(SCREEN_LISTED + SCREEN_WINDOWS)
             .into_iter()
             .filter(|w| w.hwnd != window.hwnd);
-        for (i, mut w) in std::iter::once(window.clone()).chain(others).enumerate() {
-            if i > 0 && showing(&w) == Showing::Nothing {
+        let first = (!window.is_desktop()).then(|| window.clone());
+        for (i, mut w) in first.into_iter().chain(others).enumerate() {
+            // The window in front was looked at already; with none, the first is another.
+            if (i > 0 || window.is_desktop()) && showing(&w) == Showing::Nothing {
                 kept_out += 1;
                 continue;
             }
@@ -1184,37 +1219,7 @@ impl Assistant {
         if read.is_empty() {
             return self.explain(request, lang, window, flags);
         }
-        // A picture of every monitor, with what may not be shown painted black: of every window
-        // that shows, dialogs and tool windows too, not only those listed above.
-        // Without the list of windows there is no telling what to paint black: no pictures.
-        let mut painted_out = 0;
-        // The windows are listed and judged again for each try at each monitor.
-        let mut look = || {
-            let shown = uia::shown_windows()?;
-            let open: Vec<(uia::Rect, bool)> = shown
-                .iter()
-                .flat_map(|w| {
-                    let shows = pictured(config, &w.window, showing(&w.window));
-                    painted(w.window.rect, w.covers, shows)
-                })
-                .collect();
-            painted_out = open.iter().filter(|(_, hidden)| *hidden).count();
-            Ok((shown, open))
-        };
-        let pngs: Vec<Vec<u8>> = capture::monitors()
-            .into_iter()
-            .filter_map(|m| {
-                capture::monitor_without(m, &mut look)
-                    .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
-                    .map_err(|e| info!("a monitor could not be captured: {e:#}"))
-                    .ok()
-            })
-            .collect();
-        info!(
-            "{} monitor(s) captured, {} window(s) painted out",
-            pngs.len(),
-            painted_out
-        );
+        let (pngs, _) = self.monitor_pictures().unwrap_or_default();
         let mut notes = preferences::notes(&preferences::load());
         notes.extend(self.earlier());
         let words = brain.answer_about_screen(request, lang, &read, &listed, &pngs, &notes);
@@ -1241,6 +1246,44 @@ impl Assistant {
             from_memory: false,
             correction: false,
         })
+    }
+
+    /// A picture of every monitor, with what may not be shown painted black: of every window
+    /// that shows, dialogs and tool windows too. Also says how many windows were painted out.
+    fn monitor_pictures(&self) -> Result<(Vec<Vec<u8>>, usize)> {
+        let config = &self.config;
+        // Without the list of windows there is no telling what to paint black: no pictures.
+        let mut painted_out = 0;
+        // The windows are listed and judged again for each try at each monitor.
+        let mut look = || {
+            let shown = uia::shown_windows()?;
+            let open: Vec<(uia::Rect, bool)> = shown
+                .iter()
+                .flat_map(|w| {
+                    let shows = pictured(config, &w.window, self.showing(&w.window));
+                    painted(w.window.rect, w.covers, shows)
+                })
+                .collect();
+            painted_out = open.iter().filter(|(_, hidden)| *hidden).count();
+            Ok((shown, open))
+        };
+        let pngs: Vec<Vec<u8>> = capture::monitors()
+            .into_iter()
+            .filter_map(|m| {
+                capture::monitor_without(m, &mut look)
+                    .and_then(|image| image.fit(config.screenshot_max_side).to_png())
+                    .map_err(|e| info!("a monitor could not be captured: {e:#}"))
+                    .ok()
+            })
+            .collect();
+        info!(
+            "{} monitor(s) captured, {painted_out} window(s) painted out",
+            pngs.len()
+        );
+        if pngs.is_empty() {
+            anyhow::bail!("no monitor could be captured");
+        }
+        Ok((pngs, painted_out))
     }
 
     /// Whether a request is answered in words: a question about the window, or a follow-up of
@@ -1426,7 +1469,13 @@ impl Assistant {
         // The same without noting it: for the windows around one that is pictured.
         let hidden =
             |w: &ForegroundWindow| off_limits(&self.config, &self.journal, say, w).is_some();
+        // Every monitor, as for a question about the screen.
+        let screens = || {
+            let (pngs, _) = self.monitor_pictures()?;
+            Ok(pngs)
+        };
         let job = Task {
+            screens: &screens,
             request: task,
             lang,
             window,
@@ -1961,13 +2010,38 @@ impl Assistant {
                 Voice::Waiting
                     if started.elapsed() > NO_SPEECH && !flags.holding.load(Ordering::Relaxed) =>
                 {
-                    return Ok(None);
+                    // Nothing said: the levels are still told, and the recording kept.
+                    break;
                 }
                 _ if started.elapsed() > max => break,
                 _ => {}
             }
         }
+        let (microphone, channels) = match &source {
+            Source::Mic(recorder) => (recorder.name().to_string(), recorder.channel_levels()),
+            Source::Wake(_) => ("the wake word's".to_string(), Vec::new()),
+        };
         drop(source); // the microphone is closed from here on (or back to the listener)
+        // Levels only, never what was said.
+        let db = |level: Option<f32>| level.map_or("none".into(), |l| format!("{l:.0} dBFS"));
+        let (voice, floor) = (vad.voice_db(), vad.floor_db());
+        info!(
+            "microphone \"{microphone}\": voice {}, background {}, channels [{}]",
+            db(voice),
+            db(floor),
+            channels
+                .iter()
+                .map(|&l| db(Some(l)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        // Kept before anything can give up on it: what is wrong with it is what is looked for.
+        if let Some(path) = self.keep.borrow_mut().take() {
+            match keep_recording(&path, &audio::to_16k(&recorded, rate)) {
+                Ok(()) => info!("the recording was kept in {}", path.display()),
+                Err(e) => warn!("the recording was not kept: {e:#}"),
+            }
+        }
         let start = match vad.speech_start() {
             Some(start) => start,
             // Ended by hand before the detector heard speech: let the transcription judge all of it.
@@ -1984,7 +2058,11 @@ impl Assistant {
                 .saturating_sub((rate as f32 * LEAD_IN_SECONDS) as usize)
                 .min(recorded.len())
         };
-        let audio = audio::to_16k(&[kept, &recorded[from..]].concat(), rate);
+        let mut audio = audio::to_16k(&[kept, &recorded[from..]].concat(), rate);
+        let gain = audio::normalize(&mut audio, voice, floor);
+        if gain > 0.0 {
+            info!("a soft voice: amplified {gain:.0} dB before it is sent");
+        }
         Ok(Some(Said { audio, named }))
     }
 
@@ -2052,14 +2130,36 @@ impl Assistant {
     /// Whether what the user says now may be recorded and sent: there is a window in front,
     /// and it is neither blocked nor private.
     fn may_hear(&self) -> bool {
-        let Ok(front) = uia::foreground_window() else {
+        let Ok(front) = uia::front_or_desktop() else {
             return false;
         };
-        if self.is_private(&front) {
-            self.saw_private.set(true);
-            return false;
+        let shown = if front.is_desktop() {
+            match shown_on_an_empty_desktop() {
+                Some(shown) => shown,
+                None => return false,
+            }
+        } else {
+            Vec::new()
+        };
+        self.refusal_over(std::iter::once(&front).chain(&shown))
+            .is_none()
+    }
+
+    /// Why nothing said over `windows` may be heard, if it may not: one is blocked or private.
+    fn refusal_over<'a>(
+        &self,
+        windows: impl Iterator<Item = &'a ForegroundWindow>,
+    ) -> Option<Outcome> {
+        for w in windows {
+            if self.blocked(w) {
+                return Some(Outcome::Blocked);
+            }
+            if self.is_private(w) {
+                self.saw_private.set(true);
+                return Some(Outcome::Private);
+            }
         }
-        !self.blocked(&front)
+        None
     }
 
     fn show(&self, status: Status, text: &str, anchor: Option<Rect>) {
@@ -2075,6 +2175,19 @@ impl Assistant {
     }
 }
 
+/// What shows while no window has the keyboard, but for overlays such as Wayfinder's own:
+/// `None` when it cannot be listed.
+fn shown_on_an_empty_desktop() -> Option<Vec<ForegroundWindow>> {
+    let shown = uia::shown_windows().ok()?;
+    Some(
+        shown
+            .into_iter()
+            .filter(|s| !s.see_through)
+            .map(|s| s.window)
+            .collect(),
+    )
+}
+
 /// What was said in a recording at 16 kHz; an error as soon as the request is dropped.
 fn write_down(
     gemini: &Arc<Gemini>,
@@ -2086,6 +2199,19 @@ fn write_down(
     unless_cancelled(&flags.cancel, move |dropped| {
         speech::transcribe(&gemini, &audio, lang, dropped)
     })
+}
+
+/// Writes a recording to a new file only the user can read.
+fn keep_recording(path: &std::path::Path, samples: &[f32]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(&audio::wav(samples)))
+        .map_err(|e| anyhow::anyhow!("could not create {}: {e}", path.display()))
 }
 
 /// What was recorded of a request, at 16 kHz.

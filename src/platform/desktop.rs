@@ -520,21 +520,59 @@ impl X {
         Ok(found)
     }
 
+    /// The app windows the window manager lists that do not show: those of other desktops.
+    /// Only those a user can switch to.
+    fn hidden(&self) -> Result<Vec<ForegroundWindow>> {
+        let listed = self.numbers(self.root, self.atoms._NET_CLIENT_LIST);
+        let mut found = Vec::new();
+        for &client in &listed {
+            let Some(top) = self.top_of(client) else {
+                continue;
+            };
+            let attributes = self.conn.get_window_attributes(top)?.reply();
+            let Some(attributes) = about_window(attributes)? else {
+                continue;
+            };
+            if attributes.map_state == MapState::VIEWABLE
+                || !self.switchable(client, attributes.override_redirect, &listed)
+            {
+                continue;
+            }
+            // Gone meanwhile: it is not listed.
+            if let Ok(window) = self.describe(client) {
+                found.push(window);
+            }
+        }
+        Ok(found)
+    }
+
     fn active(&self) -> Option<u32> {
+        self.active_or_none().ok().flatten()
+    }
+
+    /// The window with the keyboard; `None` when the keyboard is on the desktop itself, as on an
+    /// empty one; an error when there is no telling.
+    fn active_or_none(&self) -> Result<Option<u32>> {
         let named = self
             .numbers(self.root, self.atoms._NET_ACTIVE_WINDOW)
             .first()
             .copied()
             .filter(|&w| w != x11rb::NONE);
         if named.is_some() {
-            return named;
+            return Ok(named);
         }
-        let focus = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        let focus = self.conn.get_input_focus()?.reply()?.focus;
+        if focus == self.root {
+            return Ok(None);
+        }
         // 0 is none and 1 follows the pointer.
-        if focus <= 1 || focus == self.root {
-            return None;
+        if focus <= 1 {
+            bail!("no telling which window has the keyboard");
         }
-        self.client(self.top_of(focus)?).ok()
+        let top = self
+            .top_of(focus)
+            .context("the window with the keyboard is gone")?;
+        self.client(top).map(Some)
     }
 
     fn has_keyboard(&self, window: u32) -> bool {
@@ -708,6 +746,20 @@ pub fn foreground() -> Result<ForegroundWindow> {
 /// A window by its handle.
 pub fn describe(window: isize) -> Result<ForegroundWindow> {
     server()?.describe(id(window)?)
+}
+
+/// The window with the keyboard, or `None` when the desktop has it (an empty one); an error when
+/// there is no telling.
+pub fn active_window() -> Result<Option<ForegroundWindow>> {
+    let x = server()?;
+    x.active_or_none()?
+        .map(|active| x.describe(active))
+        .transpose()
+}
+
+/// The app windows that are on other desktops (see `X::hidden`).
+pub fn hidden() -> Result<Vec<ForegroundWindow>> {
+    server()?.hidden()
 }
 
 /// Every window that shows on screen, front first.

@@ -23,5 +23,10 @@ toml_edit = "0.25.22"
 x11rb = { version = "0.13", features = ["composite", "randr", "res", "shape", "xinput", "xtest"] }
 zbus = "5"
 
+[features]
+# Lets the tests ask a model of their own, on this computer. Never in a release.
+test-stub = []
+
 [dev-dependencies]
+wayfinder = { path = ".", features = ["test-stub"] }
 x11rb = { version = "0.13", features = ["xkb"] }

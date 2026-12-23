@@ -48,9 +48,20 @@ use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot, focus_is_text};
 use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
-pub(crate) const PAUSE_LIMIT: Duration = Duration::from_secs(60);
-/// How long a risky step waits for the user.
-pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const PAUSE_LIMIT: Duration = Duration::from_secs(300);
+/// How long a risky step, or a notice only the user can deal with, waits for them.
+pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(300);
+/// How long the user's hands have to be still before the task goes on after `wait_user`.
+const USER_STILL: Duration = Duration::from_secs(2);
+/// How often the window is looked at while the user deals with something.
+const WAIT_LOOK: Duration = Duration::from_millis(600);
+/// How long, from their "no", the control of a risky step has to go away for the task to go on.
+/// Whatever they do meanwhile, it is not longer.
+const DROPPED_WITHIN: Duration = Duration::from_secs(6);
+/// The most pictures of the whole screen one task sends.
+const MAX_OVERVIEWS: usize = 2;
+/// The most times one task hands the screen to the user.
+const MAX_WAITS: usize = 5;
 /// The most steps a run takes, for each call to the model it may make: steps planned together
 /// (`then`) are carried out without asking again.
 const STEPS_PER_CALL: usize = 4;
@@ -74,7 +85,7 @@ const CONTROLS_WAIT: Duration = Duration::from_secs(3);
 /// How long a window the task switched to has to come to the front.
 const SWITCH_WAIT: Duration = Duration::from_secs(2);
 /// How many other open windows the model is told about.
-const OTHER_WINDOWS: usize = 8;
+const OTHER_WINDOWS: usize = 20;
 /// The longest a window's title is in that list.
 const TITLE_CHARS: usize = 60;
 
@@ -95,6 +106,13 @@ pub trait Gate: Send + Sync {
     /// Waits for the user to do a risky step themselves: a physical click inside `rect`, or the
     /// physical `key`. Anything else they do or Esc is a no; Shift means they want to talk.
     fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation;
+    /// The user has the screen to themselves (`true`), or the task has it again: meanwhile what
+    /// they do neither pauses the task nor answers anything. Esc still cancels.
+    fn hand_over(&self, _on: bool) {}
+    /// How long their hands have been still since `hand_over(true)`; `None`: not touched since.
+    fn still_for(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// How a risky step left to the user ended.
@@ -104,7 +122,7 @@ pub enum Confirmation {
     Done,
     /// They did something else, or pressed Esc.
     No,
-    /// They did nothing for a minute.
+    /// They did nothing for five minutes.
     TimedOut,
     /// They tapped or held Shift to say something first.
     Talk,
@@ -168,6 +186,9 @@ pub struct Task<'a> {
     pub hidden: &'a dyn Fn(&ForegroundWindow) -> bool,
     /// Terminals may be pictured (`capture_terminals`).
     pub capture_terminals: bool,
+    /// A picture of every monitor, with what may not be shown painted black: for a step that
+    /// has to find where the task's things are.
+    pub screens: &'a dyn Fn() -> Result<Vec<Vec<u8>>>,
 }
 
 /// Says the first text and shows the second, together, where the anchor is.
@@ -292,6 +313,12 @@ fn steps_until_the_end(
     // The model asked to see the window, and whether it has in this step.
     let mut wants_picture = false;
     let mut looked = false;
+    // The same for the pictures of the whole screen: how many were sent, and whether one could
+    // not be taken.
+    let mut wants_screens = false;
+    let mut overviews = 0;
+    let mut no_screens = false;
+    let mut waits = 0;
     // Steps in a row that could not be used (a name not in the list, a control gone).
     let mut misses = 0;
     // What the window showed when the last step was done, until it is read again, and how many
@@ -384,15 +411,26 @@ fn steps_until_the_end(
                 return Ok(Ending::Cancelled);
             }
         }
-        let mut snapshot = match screen::read(&mut window, MAX_ELEMENTS, blocked) {
+        // Nothing of a terminal or of an empty desktop is read: the task goes elsewhere.
+        let read = if window.is_terminal() || window.is_desktop() {
+            screen::check(&mut window, blocked).map(|()| screen::nothing_in(&window))
+        } else {
+            screen::read(&mut window, MAX_ELEMENTS, blocked)
+        };
+        let mut snapshot = match read {
             Ok(snapshot) => snapshot,
             // A tab went to a page that must not be read, by a step or by the user's own hand.
             Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
             // The window went away while the task waited (a pause, a long step): it goes on in
             // the one in front, if any.
             Err(e) => {
-                let front =
-                    window_in_front().filter(|f| f.hwnd != window.hwnd && blocked(f).is_none());
+                let front = window_in_front()
+                    .or_else(|| {
+                        crate::uia::front_or_desktop()
+                            .ok()
+                            .filter(|f| !f.is_desktop() || nothing_shown_is_kept_out(blocked))
+                    })
+                    .filter(|f| f.hwnd != window.hwnd && blocked(f).is_none());
                 let Some(front) = front else {
                     info!(
                         "the window cannot be read ({}) and none other is in front",
@@ -423,7 +461,32 @@ fn steps_until_the_end(
         // the list.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
         let look = std::mem::take(&mut wants_picture);
-        let picture = if (bare || look) && !task.teach && queue.is_empty() {
+        let screens = if std::mem::take(&mut wants_screens) {
+            // Said on screen: every monitor is about to be sent.
+            show(Status::Thinking, say.looking_at_screens, Some(window.rect));
+            match (task.screens)() {
+                Ok(pictures) => Some(pictures),
+                Err(e) => {
+                    info!("no picture of the screen: {}", why_for_log(&e));
+                    retry_note =
+                        Some("The screen could not be pictured: choose from what you have.".into());
+                    overviews -= 1;
+                    no_screens = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let from_screens = screens.is_some();
+        let may_overview = !task.teach && !no_screens && overviews < MAX_OVERVIEWS;
+        let picture = if (bare || look)
+            && !task.teach
+            && queue.is_empty()
+            && screens.is_none()
+            // With no window there is none to picture.
+            && !window.is_desktop()
+        {
             let rules = screen::Pictures {
                 hidden: task.hidden,
                 terminals: task.capture_terminals,
@@ -492,11 +555,26 @@ fn steps_until_the_end(
             None if calls == most_calls => break,
             None => {
                 calls += 1;
-                seen = texts(&snapshot);
+                // From the monitors the model is shown no texts of this window.
+                if !from_screens {
+                    seen = texts(&snapshot);
+                }
                 let mut said = notes.clone();
                 // What it quotes comes from the window.
                 said.extend(retry_note.take().map(|n| brain::as_data(&n)));
                 let (step, then) = match &picture {
+                    _ if screens.is_some() => {
+                        let step = brain.step_from_screens(
+                            task.request,
+                            task.lang,
+                            screens.as_deref().unwrap_or_default(),
+                            &done,
+                            &listed,
+                            &said,
+                            task.think,
+                        )?;
+                        (step, Vec::new())
+                    }
                     Some(png) => {
                         let step = brain.step_from_screenshot(
                             task.request,
@@ -507,6 +585,7 @@ fn steps_until_the_end(
                             &listed,
                             &said,
                             task.think,
+                            may_overview,
                         )?;
                         (step, Vec::new())
                     }
@@ -519,6 +598,7 @@ fn steps_until_the_end(
                         &said,
                         task.think,
                         task.finish_unchecked && !task.teach,
+                        may_overview,
                     )?,
                 };
                 // A lesson goes one pointer at a time.
@@ -542,7 +622,7 @@ fn steps_until_the_end(
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
-        if step.action == "look" {
+        if step.action == "look" && !from_screens {
             if looked || picture.is_some() || task.teach {
                 return Ok(Ending::Stopped(say.not_seen.into()));
             }
@@ -551,7 +631,24 @@ fn steps_until_the_end(
             continue;
         }
         looked &= picture.is_some();
+        // Past what may be asked for, it is an answer that cannot be used (see `plan`).
+        if step.action == "overview" && may_overview && !from_screens {
+            queue.clear();
+            wants_screens = true;
+            overviews += 1;
+            continue;
+        }
         let planned = match step.point {
+            // Checked here too: a model that did not take the schema may answer anything.
+            _ if from_screens
+                && !matches!(step.action.as_str(), "switch" | "open" | "done" | "stop") =>
+            {
+                Err(
+                    "from the pictures of the monitors only switch, open, done or stop: switch to \
+                     the window first"
+                        .into(),
+                )
+            }
             Some(_) if step.action == "click" => plan_spot(&step, &window.rect),
             _ => plan(&step, &snapshot.elements, &others),
         };
@@ -562,6 +659,16 @@ fn steps_until_the_end(
                     info!("finished as planned, without checking the result");
                 }
                 return Ok(ending);
+            }
+            Ok(p)
+                if act::may_act(&window).is_err()
+                    && !matches!(p, Planned::Open { .. } | Planned::Switch { .. }) =>
+            {
+                Err(
+                    "nothing can be done in the window in front: switch to another window or \
+                     open an app"
+                        .into(),
+                )
             }
             // Typing over a text the model has not seen would lose it.
             Ok(p) => match loses_text(&p, &snapshot, &seen) {
@@ -586,6 +693,8 @@ fn steps_until_the_end(
         }
         // While the model thought: they are heard, and the window read again, before acting.
         if interrupted(flags, task.teach, &mut queue) {
+            // What was decided from the monitors is dropped: it may be asked for again.
+            overviews -= usize::from(from_screens);
             continue;
         }
         // From here a key or a click of the user's stops the step.
@@ -601,7 +710,9 @@ fn steps_until_the_end(
                 queue.clear();
                 continue;
             }
-            Err(_) if bare && picture.is_none() => {
+            Err(_)
+                if bare && !from_screens && picture.is_none() && act::may_act(&window).is_ok() =>
+            {
                 return Ok(Ending::Stopped(say.no_controls.into()));
             }
             // A name that is not in the list: the model is told, and chooses again.
@@ -616,8 +727,60 @@ fn steps_until_the_end(
                 ));
                 continue;
             }
-            Err(why) => return Ok(Ending::Stopped(why)),
+            Err(why) => {
+                info!("no step could be used: {}", logged::unquoted(&why));
+                return Ok(Ending::Stopped(say.cannot_choose.into()));
+            }
         };
+        // Cookies, a sign-in, a captcha: the user's to deal with. Nothing is done for them; the
+        // task goes on when what was in the way is gone and their hands are still.
+        if let Planned::WaitUser { what, notice } = &planned {
+            if waits == MAX_WAITS {
+                return Ok(Ending::Stopped(say.stuck.into()));
+            }
+            if !gate.alive() {
+                return Ok(Ending::Stopped(say.cannot_watch.into()));
+            }
+            waits += 1;
+            // Wayfinder's own words: nothing read on a page is said as its own.
+            show(
+                Status::Confirm,
+                &say.wait_user.replace("{what}", what.ask(say)),
+                Some(window.rect),
+            );
+            info!("waiting for the user to deal with something on screen");
+            gate.hand_over(true);
+            // A click just before the hand-over is taking over, not the hotkey's "done": it stays
+            // a pause.
+            if flags.paused.load(Ordering::Relaxed) {
+                gate.hand_over(false);
+                queue.clear();
+                continue;
+            }
+            let waited = wait_for_user(&window, *what, notice.as_ref(), flags, gate, blocked);
+            gate.hand_over(false);
+            queue.clear();
+            typed_into = None;
+            shown_before = None;
+            match waited {
+                Waited::Gone { touched } => {
+                    show(Status::Thinking, &thinking, Some(window.rect));
+                    steps.push(planned.clone().into_done(touched));
+                    // Waiting is not one of the calls the task may make.
+                    calls = calls.saturating_sub(1);
+                    looked = false;
+                }
+                Waited::Interrupted => {}
+                Waited::TimedOut => {
+                    return Ok(Ending::Stopped(say.not_confirmed_in_time.into()));
+                }
+                Waited::OffLimits(why) => return Ok(Ending::Stopped(why)),
+            }
+            if flags.cancel.load(Ordering::Relaxed) {
+                return Ok(Ending::Cancelled);
+            }
+            continue;
+        }
         // Code and files of the computer are never written as an address.
         // With what "add" writes after, so one written in two steps is seen whole.
         let address = typed_text(&planned).and_then(|text| {
@@ -746,6 +909,13 @@ fn steps_until_the_end(
         });
         // Pasting what was never seen is left to the user, unless they asked for it.
         let risk = risk.or_else(|| pastes(&planned).filter(|_| !asks_to_paste(task.request)));
+        // After the user was handed the screen (a sign-in, a banner), a button that signs in or
+        // goes on is theirs.
+        let risk = risk.or_else(|| {
+            (waits > 0)
+                .then(|| signs_in(&planned, used, task.request))
+                .flatten()
+        });
         let send = is_send(&planned) || used.is_some_and(|e| sends(what_it_does(e)));
         if enter && risk.is_some() {
             // The reason only: nothing of what the window shows.
@@ -955,7 +1125,31 @@ fn steps_until_the_end(
                     info!("nobody confirmed the risky step");
                     return Ok(Ending::Stopped(say.not_confirmed_in_time.into()));
                 }
-                Confirmation::No => return Ok(Ending::Stopped(say.not_confirmed.into())),
+                Confirmation::No => {
+                    // They chose something else (a banner's "Reject"): when that took the
+                    // control away, the step is moot and the task goes on. What they did is
+                    // never taken for a yes, and the step is not done.
+                    if let (Planned::Use { element, .. }, Some(_)) = (&planned, rect)
+                        && gate.alive()
+                    {
+                        show(Status::Thinking, &thinking, anchor);
+                        gate.hand_over(true);
+                        let gone = control_dropped(&window, element, flags, gate, blocked);
+                        gate.hand_over(false);
+                        if flags.cancel.load(Ordering::Relaxed) {
+                            return Ok(Ending::Cancelled);
+                        }
+                        if gone {
+                            info!("the user chose something else and the control is gone");
+                            // Kept for the rest of the task, in Wayfinder's own words.
+                            notes.push(DECLINED.into());
+                            queue.clear();
+                            typed_into = None;
+                            continue;
+                        }
+                    }
+                    return Ok(Ending::Stopped(say.not_confirmed.into()));
+                }
             }
         } else {
             show(Status::Acting, &progress, anchor);
@@ -1065,6 +1259,7 @@ fn steps_until_the_end(
         }
         // An app the task opened or a window it switched to: the next steps happen there.
         if let Some(front) = opened.take() {
+            looked = false;
             info!("going on in another window ({})", front.app);
             window = screen::current(&front).unwrap_or(front);
             // "Abre Spotify", "ve a la calculadora": being there is the task, no need to ask.
@@ -1104,6 +1299,252 @@ fn steps_until_the_end(
     Ok(Ending::Stopped(
         say.too_many_steps.replace("{n}", &most_calls.to_string()),
     ))
+}
+
+/// How waiting for the user ended.
+enum Waited {
+    /// What was in the way is gone, or they said so with the hotkey. `touched`: they did
+    /// something meanwhile.
+    Gone {
+        touched: bool,
+    },
+    /// Esc, something said: the run's own loop sees to it.
+    Interrupted,
+    TimedOut,
+    /// The window came to be one that must not be looked at: why.
+    OffLimits(String),
+}
+
+/// What a step that was not confirmed leaves said to the model.
+const DECLINED: &str = "Earlier you chose a step that needed the user's click, and they did \
+something else instead. Wayfinder did not do that step; the user may have: check what the window \
+shows, and do not try it again only because it was your plan.";
+
+/// Whether no window on the screen is one that must not be looked at: needed before an empty
+/// desktop is worked from.
+fn nothing_shown_is_kept_out(blocked: Blocked) -> bool {
+    crate::uia::shown_windows().is_ok_and(|all| all.iter().all(|s| blocked(&s.window).is_none()))
+}
+
+/// Waits, at most `DROPPED_WITHIN` from now whatever the user does, for the control of a risky
+/// step they did not confirm to go away. False, too, when the task's window closed, changed its
+/// title or is no longer the one in front: the task never goes on elsewhere.
+fn control_dropped(
+    window: &ForegroundWindow,
+    element: &UiElement,
+    flags: &Flags,
+    gate: &dyn Gate,
+    blocked: Blocked,
+) -> bool {
+    let until = Instant::now() + DROPPED_WITHIN;
+    let in_front = || {
+        screen::current(window).is_some_and(|now| now.title == window.title)
+            && crate::uia::foreground_window().is_ok_and(|f| f.hwnd == window.hwnd)
+    };
+    let still = || gate.still_for().is_none_or(|s| s >= USER_STILL);
+    let mut gone_before = false;
+    while Instant::now() < until {
+        std::thread::sleep(WAIT_LOOK);
+        if flags.cancel.load(Ordering::Relaxed)
+            || flags.paused.load(Ordering::Relaxed)
+            || flags.interject.load(Ordering::Relaxed)
+            || !gate.alive()
+            || !in_front()
+        {
+            return false;
+        }
+        if !still() {
+            gone_before = false;
+            continue;
+        }
+        let mut now = window.clone();
+        let gone = screen::read(&mut now, MAX_ELEMENTS, blocked).is_ok_and(|read| {
+            !read
+                .elements
+                .iter()
+                .any(|e| e.kind == element.kind && e.whole_name() == element.whole_name())
+        });
+        // Looked at again: reading takes a while.
+        if gone && gone_before && still() && in_front() {
+            return Instant::now() < until;
+        }
+        gone_before = gone;
+    }
+    false
+}
+
+/// Waits while the user deals with what is on `window`. Nothing is taken for done while their
+/// hands are on it. `notice` is a control of it (kind and whole name) that goes away when they
+/// are done. Without one, having touched something and then kept still is enough, except for a
+/// sign-in or a captcha (a code half typed): those end only when what was named goes, or with
+/// the hotkey. Nothing read here is sent anywhere.
+fn wait_for_user(
+    window: &ForegroundWindow,
+    what: Barrier,
+    notice: Option<&(&'static str, String)>,
+    flags: &Flags,
+    gate: &dyn Gate,
+    blocked: Blocked,
+) -> Waited {
+    let since = Instant::now();
+    let mut gone_before = false;
+    loop {
+        std::thread::sleep(WAIT_LOOK);
+        if flags.cancel.load(Ordering::Relaxed)
+            || flags.interject.load(Ordering::Relaxed)
+            || !gate.alive()
+        {
+            return Waited::Interrupted;
+        }
+        // The hotkey here says "done, go on".
+        if flags.paused.swap(false, Ordering::Relaxed) {
+            return Waited::Gone { touched: true };
+        }
+        if since.elapsed() > CONFIRM_LIMIT {
+            return Waited::TimedOut;
+        }
+        let still = || gate.still_for().is_none_or(|s| s >= USER_STILL);
+        if since.elapsed() < USER_STILL || !still() {
+            gone_before = false;
+            continue;
+        }
+        let gone = match screen::current(window) {
+            // The window went away.
+            None => true,
+            // On another desktop its controls may read as gone.
+            Some(now)
+                if !crate::uia::shown_windows()
+                    .is_ok_and(|all| all.iter().any(|s| s.window.hwnd == now.hwnd)) =>
+            {
+                false
+            }
+            Some(mut now) => match screen::read(&mut now, MAX_ELEMENTS, blocked) {
+                Err(e) => match e.downcast_ref::<OffLimits>() {
+                    Some(off) => return Waited::OffLimits(off.0.clone()),
+                    None => false,
+                },
+                Ok(read) => match notice {
+                    Some((kind, name)) => {
+                        !read
+                            .elements
+                            .iter()
+                            .any(|e| e.kind == *kind && e.whole_name() == name)
+                            && !(what == Barrier::SignIn
+                                && read
+                                    .elements
+                                    .iter()
+                                    .any(|e| act::names_a_password(e.kind, &e.name)))
+                    }
+                    None => !what.needs_a_sign() && gate.still_for().is_some(),
+                },
+            },
+        };
+        // Twice in a row (a page being redrawn shows nothing for a moment), and with their hands
+        // still after the look too.
+        if !still() {
+            gone_before = false;
+            continue;
+        }
+        if gone && gone_before {
+            return Waited::Gone {
+                touched: gate.still_for().is_some(),
+            };
+        }
+        gone_before = gone;
+    }
+}
+
+/// What is in the way that only the user deals with. The model picks one, and Wayfinder says
+/// it in its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Barrier {
+    Cookies,
+    SignIn,
+    Captcha,
+    Permission,
+    Other,
+}
+
+impl Barrier {
+    fn named(text: &str) -> Self {
+        match text.trim().to_lowercase().as_str() {
+            "cookies" => Barrier::Cookies,
+            "sign_in" => Barrier::SignIn,
+            "captcha" => Barrier::Captcha,
+            "permission" => Barrier::Permission,
+            _ => Barrier::Other,
+        }
+    }
+
+    /// Keeping still is not enough to take it for done.
+    fn needs_a_sign(self) -> bool {
+        matches!(self, Barrier::SignIn | Barrier::Captcha)
+    }
+
+    fn ask(self, say: &Strings) -> &'static str {
+        match self {
+            Barrier::Cookies => say.wait_cookies,
+            Barrier::SignIn => say.wait_sign_in,
+            Barrier::Captcha => say.wait_captcha,
+            Barrier::Permission => say.wait_permission,
+            Barrier::Other => say.wait_other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Barrier::Cookies => "cookie notice",
+            Barrier::SignIn => "sign-in",
+            Barrier::Captcha => "captcha",
+            Barrier::Permission => "permission prompt",
+            Barrier::Other => "notice",
+        }
+    }
+}
+
+/// Words of a button that signs in or goes on with it.
+const SIGN_IN_WORDS: &[&str] = &[
+    "sign in",
+    "signin",
+    "log in",
+    "login",
+    "iniciar sesion",
+    "inicia sesion",
+    "acceder",
+    "entrar",
+    "siguiente",
+    "next",
+    "verificar",
+    "verify",
+    "continue",
+    "continuar",
+];
+
+/// Whether a step uses a control that signs in, and the task did not ask for that by those
+/// words: what then confirms it (as `risky` says it).
+fn signs_in(
+    planned: &Planned,
+    used: Option<&UiElement>,
+    request: &str,
+) -> Option<(Option<Rect>, Option<u16>)> {
+    let request = format!(" {} ", apps::plain(request));
+    let signs = |name: &str| {
+        let name = format!(" {} ", apps::plain(name));
+        SIGN_IN_WORDS.iter().any(|w| {
+            let w = format!(" {w} ");
+            name.contains(&w) && !request.contains(&w)
+        })
+    };
+    match planned {
+        Planned::Use {
+            action, element, ..
+        } if action == "click" && signs(what_it_does(element)) => Some((Some(element.rect), None)),
+        Planned::ClickAt { label, within, .. } if signs(label) => Some((Some(*within), None)),
+        Planned::Press { shortcut, .. } if used.is_some_and(|e| signs(what_it_does(e))) => {
+            Some((None, Some(shortcut.key.0)))
+        }
+        _ => None,
+    }
 }
 
 /// The window in front, unless it is Wayfinder's own (its menu was just used): then the one under
@@ -1349,6 +1790,12 @@ enum Planned {
         label: String,
         within: Rect,
     },
+    /// The user deals with what is in the way; `what` says what, and `notice` is a control of
+    /// it, by kind and whole name.
+    WaitUser {
+        what: Barrier,
+        notice: Option<(&'static str, String)>,
+    },
     Finished(Ending),
 }
 
@@ -1424,6 +1871,7 @@ impl Planned {
                 from.kind, from.name, to.kind, to.name
             ),
             Planned::ClickAt { label, .. } => format!("click \"{label}\" in the screenshot"),
+            Planned::WaitUser { what, .. } => format!("waited at a {}", what.label()),
             Planned::Finished(_) => String::new(),
         }
     }
@@ -1459,12 +1907,19 @@ impl Planned {
             Planned::Switch { to } => format!("switch to the {} window", app_label(&to.0.app)),
             Planned::Drag { from, to } => format!("drag {} onto {}", from.kind, to.kind),
             Planned::ClickAt { x, y, .. } => format!("click at ({x}, {y}) in the screenshot"),
+            Planned::WaitUser { .. } => "wait for the user".into(),
             Planned::Finished(ending) => ending.for_log(),
         }
     }
 
     fn into_done(self, by_user: bool) -> DoneStep {
-        let line = if by_user {
+        let line = if let Planned::WaitUser { what, .. } = &self {
+            // Said as it happened: a notice may go away with nobody touching it.
+            match by_user {
+                true => format!("waited for the user, who dealt with the {}", what.label()),
+                false => format!("the {} went away by itself", what.label()),
+            }
+        } else if by_user {
             format!("the user did it: {}", self.line())
         } else {
             self.line()
@@ -1528,6 +1983,13 @@ impl Planned {
                 name: label,
                 by_user,
             },
+            Planned::WaitUser { what, .. } => DoneStep {
+                line,
+                action: "wait_user".into(),
+                kind: "user",
+                name: what.label().into(),
+                by_user,
+            },
             Planned::Finished(_) => unreachable!("a finished step is never done"),
         }
     }
@@ -1537,8 +1999,20 @@ impl Planned {
 /// control, what is typed and what it says (see `logged`).
 fn step_for_log(step: &Step) -> String {
     const ACTIONS: &[&str] = &[
-        "click", "type", "add", "keys", "press", "scroll", "drag", "open", "switch", "look",
-        "done", "stop",
+        "click",
+        "type",
+        "add",
+        "keys",
+        "press",
+        "scroll",
+        "drag",
+        "open",
+        "switch",
+        "look",
+        "done",
+        "stop",
+        "overview",
+        "wait_user",
     ];
     let mut out = match ACTIONS.iter().find(|a| **a == step.action) {
         Some(action) => action.to_string(),
@@ -1662,6 +2136,17 @@ fn plan(
             Ok(Planned::Drag {
                 from: from.clone(),
                 to: to.clone(),
+            })
+        }
+        "wait_user" => {
+            let notice = step
+                .name
+                .as_deref()
+                .and_then(|name| named(elements, name))
+                .map(|e| (e.kind, e.whole_name().to_string()));
+            Ok(Planned::WaitUser {
+                what: Barrier::named(&step.text),
+                notice,
             })
         }
         "keys" => {
@@ -2084,7 +2569,8 @@ fn open_app(
     if is_risky_name(&found.name) {
         return Err(say.app_risky.replace("{app}", &found.name));
     }
-    let open_now = crate::uia::open_windows(64);
+    // Those of other desktops too: the app is not started twice.
+    let open_now = crate::uia::switchable_windows(64);
     if !asks_for_a_new_one(request) {
         if is_window_of(&found.name, from) {
             info!("\"{}\" is already in front", found.name);
@@ -2092,7 +2578,14 @@ fn open_app(
         }
         if let Some(open) = open_now.iter().find(|w| is_window_of(&found.name, w)) {
             info!("\"{}\" is already open: switching to it", found.name);
-            return switch_to(open, blocked, say).map(|w| (w, true));
+            match switch_to(open, blocked, say) {
+                Ok(window) => return Ok((window, true)),
+                // Hidden where going to it does not bring it: started, as if it were closed.
+                Err(why) if blocked(open).is_none() => {
+                    info!("it did not come to the front: {}", logged::unquoted(&why));
+                }
+                Err(why) => return Err(why),
+            }
         }
     }
     let before: Vec<isize> = open_now.iter().map(|w| w.hwnd).collect();
@@ -2363,7 +2856,7 @@ fn scroll_part(name: &str) -> Option<bool> {
 /// The other windows a task may switch to, front first: none that `blocked` keeps out (blocked
 /// windows, and private ones).
 fn other_windows(window: &ForegroundWindow, blocked: Blocked) -> Vec<ForegroundWindow> {
-    crate::uia::open_windows(OTHER_WINDOWS * 2)
+    crate::uia::switchable_windows(OTHER_WINDOWS * 2)
         .into_iter()
         .filter(|w| w.hwnd != window.hwnd && blocked(w).is_none())
         .take(OTHER_WINDOWS)
@@ -2733,7 +3226,10 @@ fn carry_out(
         Planned::Press { .. } | Planned::Keys { .. } | Planned::ClickAt { .. } => {
             screen::revalidate(window, None, blocked)?;
         }
-        Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
+        Planned::Open { .. }
+        | Planned::Switch { .. }
+        | Planned::WaitUser { .. }
+        | Planned::Finished(_) => {}
     }
     match planned {
         Planned::Use {
@@ -2774,7 +3270,10 @@ fn carry_out(
             screen::click_at(window, *x, *y)?;
             info!("clicked at ({x}, {y}), from the screenshot");
         }
-        Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
+        Planned::Open { .. }
+        | Planned::Switch { .. }
+        | Planned::WaitUser { .. }
+        | Planned::Finished(_) => {}
     }
     Ok(())
 }
@@ -3192,7 +3691,7 @@ const BACK_WORDS: &[&str] = &[
 /// together with the step it undid, so a wrong turn is not learned.
 pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
     let mut path: Vec<&DoneStep> = Vec::new();
-    for step in steps {
+    for step in steps.iter().filter(|s| s.action != "wait_user") {
         let goes_back = (step.action == "press" && step.name.eq_ignore_ascii_case("escape"))
             || (step.action == "click"
                 && step

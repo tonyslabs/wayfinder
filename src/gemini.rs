@@ -14,11 +14,12 @@
 //! What goes and what comes back (screen content, audio) is never logged: only the model, the
 //! time it took and how many tokens.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -40,6 +41,10 @@ const THINKING_ROOM: u32 = 1024;
 /// How long one try may take.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(30);
+/// How long the model of the steps gets before the other one is asked.
+const STEP_LIMIT: Duration = Duration::from_secs(20);
+/// After it could not answer, the model of the steps is left alone this long.
+const STEP_REST: Duration = Duration::from_secs(60);
 /// The wait before asking a busy model once more.
 const BUSY_WAIT: Duration = Duration::from_millis(1500);
 
@@ -178,7 +183,7 @@ pub struct Question<'a> {
 enum Keys {
     /// Read again for each question, so a new one is used at once.
     User,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-stub"))]
     Fixed(Key),
 }
 
@@ -187,12 +192,15 @@ pub struct Gemini {
     keys: Keys,
     model: String,
     transcribe_model: String,
+    do_model: String,
+    do_resting: Mutex<Option<Instant>>,
+    step_limit: Duration,
     vocabulary: Vec<String>,
     agent: ureq::Agent,
-    /// The model does not take the least thinking level.
-    no_minimal: AtomicBool,
-    /// The model refused a schema: it is told it in words from then on.
-    no_schema: AtomicBool,
+    /// The models that do not take the least thinking level.
+    no_minimal: Mutex<HashSet<String>>,
+    /// The models that refused a schema: they are told it in words from then on.
+    no_schema: Mutex<HashSet<String>>,
     transcribe_limit: Duration,
 }
 
@@ -233,15 +241,32 @@ fn checked_model(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+fn holds(models: &Mutex<HashSet<String>>, model: &str) -> bool {
+    models
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(model)
+}
+
+fn keep(models: &Mutex<HashSet<String>>, model: &str) {
+    models
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(model.to_string());
+}
+
 impl Gemini {
     pub fn new(settings: &GeminiConfig) -> Result<Self> {
         Self::at(BASE.to_string(), Keys::User, agent(true), settings)
     }
 
     /// One that asks a server of the tests, on this computer, with a key of theirs.
-    #[cfg(test)]
-    pub(crate) fn to_stub(url: &str, settings: &GeminiConfig) -> Self {
-        let key = Keys::Fixed(Key::new(tests::KEY).unwrap());
+    #[cfg(any(test, feature = "test-stub"))]
+    #[doc(hidden)]
+    pub fn to_stub(url: &str, settings: &GeminiConfig) -> Self {
+        // Nowhere else, and never with the user's key.
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let key = Keys::Fixed(Key::new("test-key-0123456789abcdef").unwrap());
         Self::at(format!("{url}/v1beta"), key, agent(false), settings).unwrap()
     }
 
@@ -255,10 +280,16 @@ impl Gemini {
                 "" => &settings.model,
                 name => name,
             })?,
+            do_model: checked_model(match settings.do_model.trim() {
+                "" => &settings.model,
+                name => name,
+            })?,
+            do_resting: Mutex::new(None),
+            step_limit: STEP_LIMIT,
             vocabulary: settings.vocabulary.clone(),
             agent,
-            no_minimal: AtomicBool::new(false),
-            no_schema: AtomicBool::new(false),
+            no_minimal: Mutex::default(),
+            no_schema: Mutex::default(),
             transcribe_limit: TRANSCRIBE_LIMIT,
         })
     }
@@ -270,7 +301,7 @@ impl Gemini {
     fn key(&self) -> Result<Key> {
         match &self.keys {
             Keys::User => load_key(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-stub"))]
             Keys::Fixed(key) => Ok(key.clone()),
         }
     }
@@ -278,15 +309,44 @@ impl Gemini {
     /// The answer to a question, as JSON text that matches its schema (as far as the model
     /// keeps to it; one cut off for lack of room comes back as far as it got).
     pub fn answer(&self, q: &Question) -> Result<String> {
-        self.answer_with(&self.model, q)
+        self.answer_with(&self.model, q, ANSWER_LIMIT, true)
     }
 
-    fn answer_with(&self, model: &str, q: &Question) -> Result<String> {
+    /// `answer` for a step of a task: asked of `do_model`, and of `model` when that one is not
+    /// there, is out of quota, too busy or too slow.
+    pub fn answer_step(&self, q: &Question) -> Result<String> {
+        let first = &self.do_model;
+        let resting = self
+            .do_resting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|since| since.elapsed() < STEP_REST);
+        if *first == self.model || resting {
+            return self.answer(q);
+        }
+        // Not asked twice when busy: the other one is there, and a step cannot wait that long.
+        match self.answer_with(first, q, self.step_limit, false) {
+            Err(e) if timed_out(&e) || e.is::<Unavailable>() => {
+                *self.do_resting.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                warn!("{first} cannot answer now: {} chooses the step", self.model);
+                self.answer(q)
+            }
+            answered => answered,
+        }
+    }
+
+    fn answer_with(
+        &self,
+        model: &str,
+        q: &Question,
+        limit: Duration,
+        retry: bool,
+    ) -> Result<String> {
         const SLOT: &str = "\"__schema__\"";
         // Asked again, once for each thing the model turns out not to take.
         for _ in 0..3 {
-            let no_schema = self.no_schema.load(Ordering::Relaxed);
-            let level = if q.think || self.no_minimal.load(Ordering::Relaxed) {
+            let no_schema = holds(&self.no_schema, model);
+            let level = if q.think || holds(&self.no_minimal, model) {
                 "low"
             } else {
                 "minimal"
@@ -315,7 +375,7 @@ impl Gemini {
                 "generationConfig": generation,
             });
             let body = serde_json::to_string(&body)?.replacen(SLOT, q.schema, 1);
-            let value = match self.send(model, &body, ANSWER_LIMIT, q.cancel)? {
+            let value = match self.send(model, &body, limit, retry, q.cancel)? {
                 Ok(value) => value,
                 Err(refusal) => {
                     let said = refusal.message.to_lowercase();
@@ -323,7 +383,7 @@ impl Gemini {
                         && said.contains("thinking level")
                         && level == "minimal"
                     {
-                        self.no_minimal.store(true, Ordering::Relaxed);
+                        keep(&self.no_minimal, model);
                     } else if refusal.status == 400 && said.contains("schema") && !no_schema {
                         // Only the kind of refusal: its words can quote names on the screen.
                         let why = if said.contains("too many states") {
@@ -332,7 +392,7 @@ impl Gemini {
                             "another reason"
                         };
                         info!("{model} did not take the schema ({why}): it is told in words");
-                        self.no_schema.store(true, Ordering::Relaxed);
+                        keep(&self.no_schema, model);
                     } else {
                         return Err(error_of(model, &refusal));
                     }
@@ -375,7 +435,13 @@ impl Gemini {
         if first.contains("transcribe") {
             let body = json!({ "contents": [{ "role": "user",
                 "parts": parts.iter().map(Part::json).collect::<Vec<_>>() }] });
-            match self.send(first, &body.to_string(), self.transcribe_limit, cancel) {
+            match self.send(
+                first,
+                &body.to_string(),
+                self.transcribe_limit,
+                true,
+                cancel,
+            ) {
                 Err(e) if timed_out(&e) => {
                     warn!("{first} took too long: {} writes it down", self.model);
                 }
@@ -413,24 +479,27 @@ impl Gemini {
                 think: false,
                 cancel,
             },
+            ANSWER_LIMIT,
+            true,
         )?;
         let heard: Heard = serde_json::from_str(&answer)
             .map_err(|_| anyhow!("{model} did not write down the recording"))?;
         Ok(heard.heard.trim().to_string())
     }
 
-    /// Sends one question; a busy model is asked once more. The outer error is for what never
+    /// Sends one question; with `retry`, a busy model is asked once more. The outer error is for what never
     /// got an answer, the inner one for an answer that refuses.
     fn send(
         &self,
         model: &str,
         body: &str,
         limit: Duration,
+        retry: bool,
         cancel: &AtomicBool,
     ) -> Result<std::result::Result<Value, Refusal>> {
         let key = self.key()?;
         let url = format!("{}/models/{model}:generateContent", self.base);
-        let mut retried = false;
+        let mut retried = !retry;
         loop {
             // Before the first try, a retry, and each new try with another model or setting.
             if cancel.load(Ordering::Relaxed) {
@@ -492,6 +561,18 @@ impl Gemini {
     }
 }
 
+/// A model that is not there, out of quota or too busy: another may answer. Says why.
+#[derive(Debug)]
+struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 fn error_of(model: &str, refusal: &Refusal) -> anyhow::Error {
     let Refusal {
         status,
@@ -503,8 +584,13 @@ fn error_of(model: &str, refusal: &Refusal) -> anyhow::Error {
         400 if message.to_lowercase().contains("api key") => {
             anyhow!("Gemini refused the API key: check {VARIABLE}")
         }
-        429 => anyhow!("Gemini's quota for {model} is used up for now: try again in a minute"),
-        500.. => anyhow!("{model} is too busy right now ({status}): try again in a moment"),
+        404 => anyhow::Error::new(Unavailable(format!("Gemini has no model called {model}"))),
+        429 => anyhow::Error::new(Unavailable(format!(
+            "Gemini's quota for {model} is used up for now: try again in a minute"
+        ))),
+        500.. => anyhow::Error::new(Unavailable(format!(
+            "{model} is too busy right now ({status}): try again in a moment"
+        ))),
         _ => anyhow!("Gemini answered {status} {code} for {model}"),
     }
 }
@@ -729,6 +815,78 @@ pub(crate) mod tests {
         assert!(last["generationConfig"]["responseJsonSchema"].is_null());
         let system = last["systemInstruction"]["parts"][0]["text"].as_str();
         assert!(system.unwrap().contains("JSON schema"));
+    }
+
+    #[test]
+    fn a_step_falls_back_when_its_model_cannot_answer() {
+        let settings = GeminiConfig {
+            do_model: "gemini-big".into(),
+            ..GeminiConfig::default()
+        };
+        for status in [404, 429] {
+            let (url, asked) = stub(vec![refuses(status, "no"), says(r#"{"z":"ok"}"#)]);
+            let gemini = Gemini::to_stub(&url, &settings);
+            assert!(gemini.answer_step(&question(&[])).is_ok());
+            // The next step does not try it again so soon.
+            assert!(gemini.answer_step(&question(&[])).is_ok());
+            let heads: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+            assert!(heads[0].contains("gemini-big"));
+            assert!(heads[1..].iter().all(|h| h.contains(gemini.model())));
+        }
+        // Another kind of refusal is not papered over.
+        let (url, asked) = stub(vec![refuses(403, "no")]);
+        let gemini = Gemini::to_stub(&url, &settings);
+        assert!(gemini.answer_step(&question(&[])).is_err());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_step_model_that_is_busy_or_slow_is_not_asked_twice() {
+        let settings = GeminiConfig {
+            do_model: "gemini-big".into(),
+            ..GeminiConfig::default()
+        };
+        let (url, asked) = stub(vec![refuses(503, "busy"), says(r#"{"z":"ok"}"#)]);
+        let gemini = Gemini::to_stub(&url, &settings);
+        assert!(gemini.answer_step(&question(&[])).is_ok());
+        let heads: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        assert_eq!(heads.len(), 2);
+        assert!(heads[0].contains("gemini-big") && heads[1].contains(gemini.model()));
+
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let url = crate::stub::serve(move |question, out| {
+            *count.lock().unwrap() += 1;
+            if question.head.contains("gemini-big") {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let (status, body) = says(r#"{"z":"ok"}"#);
+            crate::stub::json(out, status, &body);
+        });
+        let mut gemini = Gemini::to_stub(&url, &settings);
+        gemini.step_limit = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        assert!(gemini.answer_step(&question(&[])).is_ok());
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(*asked.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn what_one_model_does_not_take_is_still_asked_of_another() {
+        let settings = GeminiConfig {
+            do_model: "gemini-big".into(),
+            ..GeminiConfig::default()
+        };
+        let (url, asked) = stub(vec![
+            refuses(400, "thinking level not supported"),
+            says(r#"{"z":"ok"}"#),
+        ]);
+        let gemini = Gemini::to_stub(&url, &settings);
+        assert!(gemini.answer_step(&question(&[])).is_ok());
+        assert!(gemini.answer(&question(&[])).is_ok());
+        let bodies: Vec<String> = asked.lock().unwrap().iter().map(|a| a.1.clone()).collect();
+        assert!(bodies[1].contains("\"low\""));
+        assert!(bodies[2].contains("\"minimal\""));
     }
 
     #[test]

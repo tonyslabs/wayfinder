@@ -51,6 +51,9 @@ block_password_managers = true
 [gemini]
 # Reads the screen and answers. "gemini-3.8-flash" is stronger and slower.
 model = "gemini-3.5-flash-lite"
+# Chooses the steps of "do it"; empty uses `model`. When it cannot answer (quota, too busy,
+# too slow), `model` does. For example "gemini-3.8-flash": stronger, slower, small free quota.
+do_model = ""
 # Writes down what you say; when it cannot answer (its quota), `model` does.
 transcribe_model = "gemini-3.5-transcribe"
 # Names to expect in what you say: apps, people, projects.

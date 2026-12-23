@@ -19,6 +19,9 @@ use wayfinder::platform::input::{self, Input, KeyPress, Mouse, MouseKind};
 use wayfinder::screen;
 use wayfinder::uia::{self, ForegroundWindow, UiElement};
 use wayfinder::voice::Flags;
+#[path = "act/tasks.rs"]
+mod tasks;
+
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ConnectionExt as _, CreateWindowAux, GrabMode, ModMask, WindowClass,
@@ -313,6 +316,9 @@ fn inside() {
     keys_stay_where_the_step_put_them(&mut desktop);
     a_cancelled_drag_is_given_up_with_escape(&mut desktop);
     a_typed_hazlo_holds_the_hotkey(&desktop);
+    the_users_screen_neither_pauses_nor_confirms(&mut desktop);
+    a_window_on_another_desktop_is_listed_and_reached(&mut desktop);
+    tasks::with_a_model_of_the_tests(&desktop);
     nothing_is_done_without_the_overlay(&desktop);
     apps_are_started_from_their_desktop_files(&desktop);
     the_resident_app_runs_once_and_quits(&desktop);
@@ -575,6 +581,55 @@ fn only_the_users_hand_confirms(d: &mut Desktop) {
         );
     }
     assert!(task.watch(false));
+}
+
+/// While the user deals with a banner or a sign-in, their hands are only timed.
+fn the_users_screen_neither_pauses_nor_confirms(_: &mut Desktop) {
+    let task = TaskGate { on_key };
+    assert!(task.watch(true));
+    signals();
+    task.hand_over(true);
+    assert_eq!(task.still_for(), None);
+    xdotool(&["key", "a"]);
+    xdotool(&["mousemove", "5", "5", "click", "1"]);
+    assert_eq!(signals(), []);
+    assert!(task.still_for().is_some_and(|s| s < Duration::from_secs(2)));
+    // Then it is taken over as ever.
+    task.hand_over(false);
+    xdotool(&["key", "a"]);
+    assert_eq!(signals(), [Signal::Pause]);
+    assert!(task.watch(false));
+}
+
+fn a_window_on_another_desktop_is_listed_and_reached(d: &mut Desktop) {
+    let bspc = |args: &[&str]| {
+        assert!(
+            Command::new("bspc")
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success()),
+            "bspc {args:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let id = format!("{:#x}", d.window.hwnd);
+    bspc(&["node", &id, "-d", "II"]);
+    bspc(&["desktop", "-f", "I"]);
+    let shown = |hwnd| uia::open_windows(64).iter().any(|w| w.hwnd == hwnd);
+    assert!(!shown(d.window.hwnd));
+    let listed = uia::switchable_windows(64);
+    assert!(listed.iter().any(|w| w.hwnd == d.window.hwnd), "{listed:?}");
+    assert!(act::bring_to_front(d.window.hwnd));
+    wait_for("the window", || shown(d.window.hwnd));
+    // An empty desktop has a stand-in for a front window, in which nothing is done.
+    bspc(&["desktop", "-f", "II"]);
+    bspc(&["node", &id, "-d", "I"]);
+    let front = uia::front_or_desktop().unwrap();
+    assert!(front.is_desktop(), "{front:?}");
+    assert!(act::may_act(&front).is_err());
+    assert!(screen::current(&front).is_some());
+    bspc(&["desktop", "-f", "I"]);
+    d.fresh();
 }
 
 fn escape_is_kept_from_the_app_but_for_wayfinders_own(d: &mut Desktop) {

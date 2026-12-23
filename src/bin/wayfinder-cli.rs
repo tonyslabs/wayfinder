@@ -32,7 +32,9 @@ Usage:
                                         (starting with \"hazlo\" / \"do it\", it is done)
   wayfinder-cli do \"<task>\"             carry the task out: clicks and types. Moving the mouse or
                                         a key pauses, Esc stops, risky steps wait for your click
-  wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking
+  wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking,
+                                        and shows what was understood; --keep <file.wav> also saves
+                                        what was recorded (a new file, only yours), to find out why
   wayfinder-cli run                     hold the hotkey of the settings: press it, ask aloud, get the
                                         answer. Again while listening: the request is complete; again
                                         while thinking, or Esc at any point: cancel. Ctrl+C ends; --times N after N requests
@@ -109,6 +111,7 @@ struct Args {
     times: usize,
     out: Option<PathBuf>,
     model: Option<String>,
+    keep: Option<PathBuf>,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -125,6 +128,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         times: 0,
         out: None,
         model: None,
+        keep: None,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -141,6 +145,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--screenshot" => args.sight = Sight::Screenshot,
             "--times" => args.times = iter.next().context("--times needs a number")?.parse()?,
             "--no-overlay" => args.overlay = false,
+            "--keep" => args.keep = Some(iter.next().context("--keep needs a file")?.into()),
             "--out" => args.out = Some(iter.next().context("--out needs a file")?.into()),
             "--model" => args.model = Some(iter.next().context("--model needs a model's name")?),
             "--visible-to-capture" => args.visible_to_capture = true,
@@ -162,6 +167,9 @@ fn run(raw: Vec<String>) -> Result<()> {
         );
     }
     let args = parse_args(raw)?;
+    if args.keep.is_some() && args.command != "listen" {
+        bail!("--keep only goes with listen: nothing else records");
+    }
     let config_path = match &args.config {
         Some(p) => p.clone(),
         None => config::default_path()?,
@@ -299,7 +307,7 @@ fn target(args: &Args) -> Result<uia::ForegroundWindow> {
                 );
                 std::thread::sleep(args.delay);
             }
-            uia::foreground_window()
+            uia::front_or_desktop()
         }
     }
 }
@@ -776,6 +784,15 @@ fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
 
 fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
     let mut assistant = assistant(config_path, args)?;
+    if let Some(path) = &args.keep {
+        if path.exists() {
+            bail!(
+                "{} is already there: --keep writes a new file",
+                path.display()
+            );
+        }
+        assistant.keep_recording(path.clone());
+    }
     let phase = |p: Phase| {
         if p != Phase::Idle {
             info!("{p:?}");
@@ -792,6 +809,10 @@ fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
         }
         let outcome = assistant.ask(window, &flags, &phase, Mode::Teach);
         gate::watch_keys(false, on_key);
+        // On the screen only: what is said is never logged.
+        if let Some(heard) = assistant.take_heard() {
+            println!("heard: {heard}");
+        }
         outcome
     };
     for turn in 1..args.times.max(1) {
@@ -871,7 +892,7 @@ fn cmd_run(config_path: PathBuf, args: &Args) -> Result<()> {
                 if let Some(model) = &args.model {
                     assistant.use_model(model);
                 }
-                uia::foreground_window()
+                uia::front_or_desktop()
             })
             .and_then(|window| assistant.ask(window, &flags, &phase, mode));
         gate::watch_keys(false, on_key);
