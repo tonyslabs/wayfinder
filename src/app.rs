@@ -3,8 +3,7 @@
 //! Two threads:
 //! - **main**: takes what happens (the tray icon and its menu, the hotkey and, only while a
 //!   request runs, a watch on the keyboard that catches Esc) from one queue of events;
-//! - **worker**: the requests themselves (microphone, model servers, overlay). It also unloads
-//!   the models after `idle_unload_minutes` without use.
+//! - **worker**: the requests themselves (microphone, Gemini, overlay).
 //!
 //! The worker reports its phase through an atomic and an event; the main thread sets the cancel
 //! flags the worker checks. The calls to the desktop are in `platform`.
@@ -82,7 +81,6 @@ const GATE_CONFIRM: u8 = 2;
 const TAKE_OVER_PIXELS: i64 = 100;
 const HOTKEY_ID: i32 = 1;
 
-const ID_UNLOAD: usize = 1;
 const ID_CONFIG: usize = 2;
 const ID_LOGS: usize = 3;
 const ID_AUTOSTART: usize = 4;
@@ -100,19 +98,14 @@ const ID_WAKE_MEDIA: usize = 15;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
-/// "Voice": the voices of `tts::VOICES`, by their index.
-const ID_VOICE: usize = 60;
 /// "Speed of the steps": deliberate, balanced, fast.
 const ID_PACE: usize = 30;
 const ID_CAPTION_STYLE: usize = 40;
 const ID_CAPTION_SIZE: usize = 50;
-const ID_MODEL: usize = 100;
 
 /// The main thread's queue, for the worker and the hooks.
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
-/// Whether a model is in memory, for the menu's "free the memory" item.
-static LOADED: AtomicBool = AtomicBool::new(false);
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
 /// The name or a hotkey while a request was being thought about: once it is cut short, a new one
@@ -140,7 +133,6 @@ enum Job {
     /// The user's physical click after an answer.
     Click(i32, i32),
     Reload,
-    Unload,
     Quit,
 }
 
@@ -342,11 +334,6 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         })
     });
     show_icon();
-    // The first run, or a path gone: the settings window opens on what this PC needs.
-    if loaded.is_ok() && crate::setup::is_needed(&config) {
-        info!("something Wayfinder needs is missing: the setup opens");
-        open_settings(Some("setup"));
-    }
     if config.wake.enabled && !State::load().wake_off {
         start_wake(&config);
     }
@@ -380,14 +367,14 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
         listener.stop();
     }
-    // The worker stops the model servers; it may be waiting on one for a moment.
+    // The worker may be waiting on the model for a moment.
     let (done_tx, done_rx) = channel();
     std::thread::spawn(move || {
         let _ = worker.join();
         let _ = done_tx.send(());
     });
     if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-        warn!("the worker did not stop in time; the servers end with Wayfinder");
+        warn!("the worker did not stop in time");
     }
     info!("bye");
     Ok(())
@@ -521,7 +508,7 @@ pub fn quit_running() -> Result<()> {
 }
 
 /// Closes the Wayfinder running in this session, if there is one, and waits until its process has
-/// ended: it holds the one-per-session claim while it stops its servers, and a Wayfinder started
+/// ended: it holds the one-per-session claim while it ends, and a Wayfinder started
 /// before the end of that would take it for one still running.
 pub fn quit_and_wait(limit: Duration) -> Result<()> {
     let Some(pid) = shell::running_instance()? else {
@@ -1092,8 +1079,6 @@ fn show_menu() -> bool {
     };
     let config = Config::load(&config_path).unwrap_or_default();
     let ui = strings::interface(&config.ui_language);
-    let choices = config.model_choices();
-    let current = State::load().model_index(&choices);
     let autostart_on = autostart::is_enabled();
     let listening = with_app(|app| app.listener.is_some()).unwrap_or(false);
 
@@ -1116,12 +1101,6 @@ fn show_menu() -> bool {
     };
     menu.push(greyed(0, &format!("{} — {}", config.name, config.hotkey)));
     menu.push(Item::Separator);
-    let models = choices
-        .iter()
-        .enumerate()
-        .map(|(i, choice)| entry(ID_MODEL + i, &choice.name, i == current))
-        .collect();
-    menu.push(submenu(ui.model, models));
     let state = State::load();
     let language = state.language(&config.ui_language);
     let languages = SPEECH_CHOICES
@@ -1133,28 +1112,6 @@ fn show_menu() -> bool {
         })
         .collect();
     menu.push(submenu(ui.speech_language, languages));
-    if config.voice.speak {
-        let current = tts::voice_for(language, &config.voice, &state).1;
-        let mut online = false;
-        let mut voices = Vec::new();
-        for (i, voice) in tts::VOICES.iter().enumerate() {
-            if voice.lang != language {
-                continue;
-            }
-            if voice.online && !online {
-                online = true;
-                voices.push(Item::Separator);
-            }
-            let gender = if voice.female { ui.female } else { ui.male };
-            let label = if voice.online {
-                format!("{} — {gender}, {}", voice.name, ui.online)
-            } else {
-                format!("{} — {gender}", voice.name)
-            };
-            voices.push(entry(ID_VOICE + i, &label, current == voice.id));
-        }
-        menu.push(submenu(ui.voice, voices));
-    }
     let paces = Pace::ALL
         .iter()
         .enumerate()
@@ -1181,11 +1138,6 @@ fn show_menu() -> bool {
         )
     }));
     menu.push(submenu(ui.caption, captions));
-    menu.push(if LOADED.load(Ordering::Relaxed) {
-        entry(ID_UNLOAD, ui.unload, false)
-    } else {
-        greyed(ID_UNLOAD, ui.unload)
-    });
     menu.push(Item::Separator);
     menu.push(entry(ID_CONFIG, ui.open_config, false));
     menu.push(entry(ID_LOGS, ui.open_logs, false));
@@ -1234,9 +1186,6 @@ fn show_menu() -> bool {
 
     match chosen {
         0 => {}
-        ID_UNLOAD => {
-            with_app(|app| app.jobs.send(Job::Unload));
-        }
         ID_CONFIG => open_settings(None),
         ID_LOGS => {
             if let Ok(dir) = data_dir() {
@@ -1365,18 +1314,6 @@ fn show_menu() -> bool {
             quit();
             return true;
         }
-        id if (ID_VOICE..ID_VOICE + tts::VOICES.len()).contains(&id) => {
-            let voice = &tts::VOICES[id - ID_VOICE];
-            info!("voice for {:?}: {}", voice.lang, voice.id);
-            let mut state = State::load();
-            match voice.lang {
-                crate::brain::Language::Spanish => state.voice_es = voice.id.to_string(),
-                crate::brain::Language::English => state.voice_en = voice.id.to_string(),
-            }
-            if let Err(e) = state.save() {
-                warn!("could not save the voice: {e:#}");
-            }
-        }
         id if (ID_SPEECH..ID_SPEECH + SPEECH_CHOICES.len()).contains(&id) => {
             let code = SPEECH_CHOICES[id - ID_SPEECH];
             info!("language: {code} (menu, listening, replies and voice)");
@@ -1423,24 +1360,6 @@ fn show_menu() -> bool {
             {
                 warn!("could not save the speed of the steps: {e:#}");
             }
-        }
-        id if id >= ID_MODEL && id - ID_MODEL < choices.len() => {
-            let choice = &choices[id - ID_MODEL];
-            let state = State {
-                model: choice.name.clone(),
-                ..State::load()
-            };
-            if let Err(e) = state.save() {
-                warn!("could not save the chosen model: {e:#}");
-            }
-            info!("model chosen: {}", choice.name);
-            let mut tip_config = config.clone();
-            tip_config.models = vec![choice.clone()];
-            with_app(|app| {
-                app.tip = tooltip(&tip_config);
-                let _ = app.jobs.send(Job::Reload);
-            });
-            show_icon();
         }
         _ => {}
     }
@@ -1498,11 +1417,12 @@ fn on_settings_saved(caption: bool) {
     }
 }
 
-/// "Wayfinder — Ctrl+Alt+Space" and the model in use.
+/// "Wayfinder — Ctrl+Alt+Space" and the model.
 fn tooltip(config: &Config) -> String {
-    let choices = config.model_choices();
-    let model = &choices[State::load().model_index(&choices)].name;
-    format!("{} — {}\n{model}", config.name, config.hotkey)
+    format!(
+        "{} — {}\n{}",
+        config.name, config.hotkey, config.gemini.model
+    )
 }
 
 /// The tray's icon for the phase, with its tip.
@@ -1537,7 +1457,7 @@ fn post_phase(phase: Phase) {
     post(Event::Phase);
 }
 
-/// The worker thread: runs requests one at a time and unloads idle models.
+/// The worker thread: runs requests one at a time.
 fn work(
     config_path: PathBuf,
     config: Config,
@@ -1572,12 +1492,10 @@ fn work(
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
-                assistant.servers.unload_if_idle();
                 let ui = strings::interface(&assistant.config.ui_language);
                 if let Err(e) = assistant.journal.digest_if_idle(ui) {
                     warn!("journal digest: {e:#}");
                 }
-                LOADED.store(assistant.servers.any_running(), Ordering::Relaxed);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1595,16 +1513,13 @@ fn work(
                     warn!("settings: {e:#}");
                 }
             }
-            Job::Unload => assistant.servers.unload(),
             Job::Quit => break,
         }
-        LOADED.store(assistant.servers.any_running(), Ordering::Relaxed);
     }
     let ui = strings::interface(&assistant.config.ui_language);
     if let Err(e) = assistant.journal.digest(ui) {
         warn!("journal digest: {e:#}");
     }
-    assistant.servers.unload();
 }
 
 fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode: Mode) {

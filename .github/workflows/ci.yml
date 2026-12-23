@@ -24,7 +24,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
 
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config unzip zip xvfb picom xdotool
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config xvfb picom xdotool
 
       # Compiled dependencies kept between runs, keyed by Cargo.lock and the toolchain, so a
       # change to Wayfinder's own code does not compile them again. Only main saves the cache;

@@ -4,9 +4,40 @@
 //! kind of control, how long it took, how it ended. It never holds the words: not what the user
 //! said, typed or asked to keep in mind, not what a window shows, and not the name of a control,
 //! which in a chat is a person's. What was there is told by its length.
-//!
-//! Only `RUST_LOG=debug`, set by hand to look into a problem, writes the questions to the model
-//! and its answers whole.
+//! The questions to the model and its answers are not logged at any level.
+
+/// The HTTP client and TLS write what they send, which holds what is on the screen and the
+/// microphone, so whatever `RUST_LOG` says nothing finer than `info` of theirs is written.
+const HUSHED: &[&str] = &["ureq", "rustls"];
+
+struct Hushed(env_logger::Logger);
+
+impl log::Log for Hushed {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        // By the start of the target: every module of theirs, and crates named after them.
+        let theirs = HUSHED.iter().any(|t| metadata.target().starts_with(t));
+        !(theirs && metadata.level() > log::Level::Info) && self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// Starts the log as `builder` says, with `HUSHED` on top.
+pub fn start(builder: &mut env_logger::Builder) {
+    let logger = builder.build();
+    let most = logger.filter();
+    if log::set_boxed_logger(Box::new(Hushed(logger))).is_ok() {
+        log::set_max_level(most);
+    }
+}
 
 /// The most of an error that is logged: a server may answer with the whole question it was asked.
 const LONGEST: usize = 300;
@@ -66,6 +97,22 @@ fn without_the_text(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_http_client_is_never_heard_below_info_whatever_is_asked_for() {
+        use log::{Level, Log, Metadata};
+        let asked = "trace,ureq=trace,ureq::run=trace,ureq_proto::client=trace,rustls::conn=debug";
+        let logger = Hushed(env_logger::Builder::new().parse_filters(asked).build());
+        let enabled = |target, level| {
+            logger.enabled(&Metadata::builder().target(target).level(level).build())
+        };
+        for target in ["ureq", "ureq::run", "ureq_proto::client", "rustls::conn"] {
+            assert!(!enabled(target, Level::Debug), "{target}");
+            assert!(!enabled(target, Level::Trace), "{target}");
+            assert!(enabled(target, Level::Info), "{target}");
+        }
+        assert!(enabled("wayfinder::voice", Level::Trace));
+    }
 
     #[test]
     fn a_text_is_told_by_its_length() {

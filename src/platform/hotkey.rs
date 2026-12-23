@@ -53,9 +53,13 @@ fn x_modifiers(modifiers: u32) -> u16 {
     .fold(0, |all, (_, x)| all | u16::from(x))
 }
 
+/// Escape's virtual-key code: the one key grabbed alone, and only while a request runs.
+pub const ESCAPE: u32 = 0x1b;
+
 /// The keysym of a virtual-key code of `config::parse_hotkey`.
 fn keysym(key: u32) -> Option<u32> {
     match key {
+        ESCAPE => Some(0xff1b),
         0x20 | 0x30..=0x39 => Some(key),
         // Letters: the unshifted symbol.
         0x41..=0x5a => Some(key + 0x20),
@@ -157,7 +161,7 @@ impl Hotkeys {
             .first()
             .context("the keyboard has no such key")?;
         let modifiers = x_modifiers(modifiers);
-        if modifiers == 0 {
+        if modifiers == 0 && key != ESCAPE {
             bail!("a hotkey needs Ctrl, Alt, Shift or Win");
         }
         let locks = locks(&self.conn)?;
@@ -190,6 +194,22 @@ impl Hotkeys {
                 modifiers,
                 code,
             });
+        Ok(())
+    }
+
+    /// Lets go of the hotkey added as `id`.
+    pub fn remove(&self, id: i32) -> Result<()> {
+        let locks = locks(&self.conn)?;
+        let mut grabs = self.grabs.lock().unwrap_or_else(|e| e.into_inner());
+        for grab in grabs.iter().filter(|g| g.id == id) {
+            for lock in &locks {
+                let modifiers = ModMask::from(grab.modifiers | lock);
+                self.conn
+                    .ungrab_key(grab.code, self.root, modifiers)?
+                    .check()?;
+            }
+        }
+        grabs.retain(|g| g.id != id);
         Ok(())
     }
 }
@@ -314,6 +334,15 @@ mod tests {
         }
         // Another combination is not it.
         assert!(xdotool(&["key", "ctrl+space"]));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // Escape alone, held only for a while.
+        assert!(keys.add(8, 0, 0x20).is_err(), "no other key goes alone");
+        keys.add(8, 0, ESCAPE).unwrap();
+        assert!(xdotool(&["key", "Escape"]));
+        assert_eq!(rx.recv_timeout(wait), Ok(8));
+        keys.remove(8).unwrap();
+        other.add(2, 0, ESCAPE).unwrap();
+        assert!(xdotool(&["key", "Escape"]));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         drop(keys);
         other.add(1, modifiers, key).unwrap();

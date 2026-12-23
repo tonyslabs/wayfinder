@@ -1,11 +1,13 @@
-# Wayfinder settings. The real file lives in %APPDATA%\wayfinder\config.toml.
-# Every line is optional except the paths: anything left out takes the default shown here.
+# Wayfinder settings. The real file lives in ~/.config/wayfinder/config.toml.
+# Every line is optional: anything left out takes the default shown here.
+#
+# The Gemini API key is NOT here. It goes in ~/.config/wayfinder/env, one line, and the file must
+# be yours alone (chmod 600):
+#     GEMINI_API_KEY=<your key, from https://aistudio.google.com/apikey>
+# The GEMINI_API_KEY environment variable is used instead when it is set.
 
 # What the assistant is called. Name it whatever you like.
 name = "Wayfinder"
-
-# Minutes without a request before the model servers stop, to free VRAM and RAM (0 = never).
-idle_unload_minutes = 30
 
 # Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
 screenshot_max_side = 1280
@@ -25,122 +27,61 @@ microphone = ""
 # The longest a spoken request may last, in seconds.
 max_listen_seconds = 15
 
-# The key for "do it": Wayfinder carries the task out instead of pointing. You can also start a
-# request with "do it…" / "hazlo…". Risky steps (send, delete, pay, close…) are always left to you.
+# Carrying tasks out ("do it") is not on Linux yet: these wait for it.
 do_hotkey = "Ctrl+Alt+Shift+Space"
 max_steps = 12
-# The model reasons before each step: about 5 s a step instead of 3, and much better at long tasks.
 do_thinking = true
 
-# The menu's language: "en", "es", or empty for Windows' display language.
+# The menu's language: "en", "es", or empty for the system's language.
 ui_language = ""
 
-# Learn from your clicks and corrections (kept in %LOCALAPPDATA%\wayfinder\lessons.json).
+# Learn from your clicks and corrections (kept in ~/.local/share/wayfinder/lessons.json).
 learn = true
 
-# Windows Wayfinder never reads or touches: substrings of the window title or the process name.
-# For example: ["KeePass", "Bitwarden", "1Password", "online banking"]
+# Windows Wayfinder never reads, pictures or names to the model: substrings of the window title or
+# the program's name. For example: ["online banking", "signal"]
 blocked_windows = []
+# Terminals are never pictured (they show keys and passwords): true to allow it.
+capture_terminals = false
+# The usual password managers and password prompts (KeePass, Bitwarden, 1Password, pinentry…) are
+# blocked besides the list above.
+block_password_managers = true
 
-[llama]
-# llama.cpp's server, built with Vulkan (or CUDA, ROCm...), and a computer-use model in GGUF.
-server = ""   # e.g. 'C:\tools\llama.cpp\llama-server.exe'
-model = ""    # e.g. 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
-mmproj = ""   # e.g. 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
-port = 8231
-context = 8192
-# Flash attention: "auto" (llama.cpp decides), "on" or "off". On an AMD RX 6600 with Vulkan, "off"
-# made a task step 1.5 times as fast; with CUDA, "on" is usually faster. Measure on your card.
-flash_attention = "auto"
-extra_args = []
-
-[whisper]
-# whisper.cpp's server and a multilingual model (large-v3-turbo understands English and Spanish).
-server = ""   # e.g. 'C:\tools\whisper.cpp\whisper-server.exe'
-model = ""    # e.g. 'C:\tools\whisper.cpp\models\ggml-large-v3-turbo.bin'
-port = 8232
-# Names Whisper should expect: apps, people, projects.
+# The models. Everything Wayfinder reads of the screen, and your voice, goes to Google.
+[gemini]
+# Reads the screen and answers. "gemini-3.8-flash" is stronger and slower.
+model = "gemini-3.5-flash-lite"
+# Writes down what you say; when it cannot answer (its quota), `model` does.
+transcribe_model = "gemini-3.5-transcribe"
+# Names to expect in what you say: apps, people, projects.
 vocabulary = ["Wayfinder", "Obsidian", "GitHub", "Visual Studio Code"]
-extra_args = []
 
-# Models to switch between from the tray menu. Without this list, [llama] model and mmproj are used.
-# [[models]]
-# name = "Holo3.1-4B"
-# model = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
-# mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
-#
-# A Claude model through the Anthropic API instead of a local file: paid by use (about US$0.0005
-# a question with Claude Haiku 5.5), and windows in `private` are
-# never sent to it (the first local model above answers those). Save your API key with
-# `wayfinder-cli cloud key`.
-# [[models]]
-# name = "Claude Haiku 5.5 (cloud)"
-# claude = "claude-haiku-5-5"
-#
-# The careful tier: better at long tasks and crowded windows, about twenty times the price of
-# Claude Haiku 5.5 (about US$0.01 a question).
-# [[models]]
-# name = "Claude Sonnet 5.5 (cloud)"
-# claude = "claude-sonnet-5-5"
-#
-# Any model behind an OpenAI-compatible endpoint, in the cloud (OpenAI, Gemini, OpenRouter,
-# Groq…) or on this PC (Ollama, LM Studio, vLLM): its address up to /v1 and its name there.
-# Save a cloud endpoint's key with `wayfinder-cli cloud key "<its name>"`. One on another
-# computer never sees private windows; its prices (US$ per million tokens, from the provider's
-# page) make its answers count toward the monthly limit below. `vision = false` for a model that
-# does not read pictures; `extra_body` for what else the provider takes, such as turning a
-# reasoning model's thinking off.
-# [[models]]
-# name = "Qwen3-VL 8B (Ollama)"
-# base_url = "http://localhost:11434/v1"
-# api_model = "qwen3-vl:8b"
-
-# What the paid models (Claude, and endpoints with prices) may cost each month, counted by
-# Wayfinder from the token counts they return; past it, it stops asking them until the next month. A prepaid balance with auto-reload off is the hard limit.
-# [claude]
-# monthly_limit_usd = 4.5
-
-# Calling it by name. While on, the microphone stays open (its indicator in the taskbar stays on)
-# and only a tiny model that knows these names hears it; nothing is recorded, sent or transcribed
-# until you say one. "wayfinder" is built in; train others with train/wake.py. The icon's menu
-# turns it off and on.
+# Calling it by name. While on, the microphone stays open and only a tiny model on this computer
+# that knows these names hears it; nothing is recorded, sent or transcribed until you say one.
+# "wayfinder" is built in; train others with train/wake.py.
 [wake]
 enabled = false
 words = ["wayfinder"]
 
-# Music by voice ("skip that song", "pausa la música", "set volume to 30%"): done at once through
-# Windows' media controls. "Play music" opens this player when nothing is there to play.
+# Music by voice: not on Linux yet.
 [media]
 default_app = "Spotify"
 
-# Saying the answers out loud. The icon's menu turns it off and on.
-# engine = "windows": the voices installed in Windows (Settings → Time & language → Speech): nothing
-#   to set up; a language with no voice installed stays silent.
-# engine = "kokoro": Kokoro-82M, a small neural voice that sounds far more natural, in English and
-#   Spanish. It needs a Python with kokoro-onnx (pip install kokoro-onnx) and the folder with
-#   kokoro-v1.0.onnx and voices-v1.0.bin. It runs on the CPU and says the reply a sentence at a
-#   time: the first sentence takes about 1.5 s to make with `threads = 2`, 1.2 s with 4. When it is
-#   not set up on this PC, Windows' voice speaks instead.
-# english / spanish: part of a Windows voice's name ("Zira"), or a Kokoro voice ("af_heart",
-#   "am_michael", "ef_dora", "em_alex"). Empty: the first Windows voice for the language, or
-#   af_heart / ef_dora.
+# Saying the answers out loud: not on Linux yet.
 [voice]
 speak = false
-engine = "windows"
 english = ""
 spanish = ""
 speed = 1.0
-# python = 'C:\path\to\venv\Scripts\python.exe'
-# kokoro_models = 'C:\path\to\kokoro'
-# threads = 2
 
-# The session log. Every request goes to %LOCALAPPDATA%\wayfinder\journal\; with `dir` set, a digest
-# of each session is also added to a monthly Markdown note there (an Obsidian vault folder, say).
+# The session log. Every request goes to ~/.local/share/wayfinder/journal/; with `dir` set, a
+# digest of each session is also added to a monthly Markdown note there (an Obsidian vault folder).
 [journal]
 dir = ""
 file = "wayfinder_{yyyy}_{mm}.md"
 header = "# Wayfinder {yyyy}-{mm}\n"
-# Windows logged only as "work (details omitted)": substrings of the title or process name. They are
-# never shown to a cloud model, nor is anything about them said by an online voice.
+# Private windows: substrings of the title or program name. They are never sent to the model
+# (Wayfinder says the window is private) and are logged only as "work (details omitted)".
+# Windows that cannot be identified and remote desktop viewers are private without being listed.
 private = []
 idle_minutes = 10

@@ -6,8 +6,7 @@
 //! itself is in `platform::shell`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -15,10 +14,9 @@ use crate::config::{CaptionStyle, Config, State, data_dir, default_path};
 use crate::logged;
 use crate::platform::shell::{self, Tell};
 use crate::settings;
-use crate::setup;
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const PAGE: &str = include_str!("settings.html");
@@ -77,15 +75,6 @@ fn respond(config_path: &Path, method: &str, path: &str, body: &[u8]) -> Reply {
             Ok(json!({ "templates": settings::template_names() }))
         }),
         ("POST", "/api/open") => parse::<Named>(body).and_then(|t| open(config_path, &t.name)),
-        ("GET", "/api/setup") => setup_plan(config_path),
-        ("GET", "/api/setup/progress") => Ok(json!(job())),
-        ("POST", "/api/setup/start") => {
-            parse::<Ids>(body).and_then(|t| setup_start(config_path, t.ids))
-        }
-        ("POST", "/api/setup/cancel") => {
-            CANCEL.store(true, Ordering::Relaxed);
-            Ok(json!({}))
-        }
         ("POST", "/api/close") => {
             shell::close_settings_window();
             Ok(json!({}))
@@ -116,11 +105,6 @@ fn parse<T: for<'a> Deserialize<'a>>(body: &[u8]) -> Result<T> {
 #[derive(Deserialize)]
 struct Named {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct Ids {
-    ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -181,118 +165,6 @@ fn start_again(config_path: &Path) -> Result<()> {
     }
     command.spawn()?;
     Ok(())
-}
-
-// ---------------------------------------------------------------------------------------------
-// The first-run setup (see `setup`): downloads run on a thread of this window, and the page asks
-// how far they are.
-
-/// How the setup's downloads are going.
-#[derive(Debug, Clone, Default, Serialize)]
-struct Job {
-    running: bool,
-    /// The download under way, and its bytes.
-    current: Option<String>,
-    done: u64,
-    total: u64,
-    /// The downloads ready, by id.
-    finished: Vec<String>,
-    /// Why it stopped (not `error`: the page reads an `error` as the request failing).
-    failed: Option<String>,
-    /// Stopped by the user; what was downloaded stays for next time.
-    cancelled: bool,
-    /// The settings were written with what was downloaded.
-    written: bool,
-}
-
-static JOB: LazyLock<Mutex<Job>> = LazyLock::new(|| Mutex::new(Job::default()));
-static CANCEL: AtomicBool = AtomicBool::new(false);
-
-fn job() -> Job {
-    JOB.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-fn set_job(change: impl FnOnce(&mut Job)) {
-    change(&mut JOB.lock().unwrap_or_else(|e| e.into_inner()));
-}
-
-/// What this PC needs, for the page.
-fn setup_plan(config_path: &Path) -> Result<Value> {
-    let config = Config::load(config_path)?;
-    let plan = setup::plan(&config, &setup::gpus());
-    Ok(json!({
-        "gpu": plan.gpu,
-        "local_fits": plan.local_fits,
-        "items": plan.items,
-        "job": job(),
-    }))
-}
-
-/// Starts the downloads named, one after the other; at the end the settings get their paths and
-/// the running app reads them again.
-fn setup_start(config_path: &Path, ids: Vec<String>) -> Result<Value> {
-    // The catalogue is still the Windows builds; it goes away in phase 4 (docs/LINUX.md).
-    if !cfg!(test) {
-        return crate::platform::not_yet("setup");
-    }
-    let downloads: Vec<&'static setup::Download> = ids
-        .iter()
-        .map(|id| setup::by_id(id).with_context(|| format!("there is no download {id:?}")))
-        .collect::<Result<_>>()?;
-    {
-        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
-        if job.running {
-            bail!("the downloads are already running");
-        }
-        *job = Job {
-            running: true,
-            ..Job::default()
-        };
-    }
-    CANCEL.store(false, Ordering::Relaxed);
-    let path = config_path.to_path_buf();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<()> {
-            let mut got = Vec::new();
-            for d in downloads {
-                set_job(|j| {
-                    j.current = Some(d.id.to_string());
-                    j.done = 0;
-                    j.total = d.size;
-                });
-                let progress = |done: u64, total: u64| {
-                    set_job(|j| {
-                        j.done = done;
-                        j.total = total;
-                    })
-                };
-                let file = setup::fetch(d, &progress, &CANCEL)?;
-                got.push((d.part, file));
-                set_job(|j| j.finished.push(d.id.to_string()));
-            }
-            let config = Config::load(&path)?;
-            settings::write_config(&path, &setup::with_paths(&config, &got))?;
-            set_job(|j| j.written = true);
-            tell_app(false);
-            Ok(())
-        })();
-        let cancelled = result.is_err() && CANCEL.load(Ordering::Relaxed);
-        match &result {
-            Err(_) if cancelled => info!("setup: cancelled"),
-            Err(e) => warn!("setup: {e:#}"),
-            Ok(()) => {}
-        }
-        set_job(|j| {
-            j.running = false;
-            j.current = None;
-            j.cancelled = cancelled;
-            j.failed = result
-                .err()
-                .filter(|_| !cancelled)
-                .map(|e| format!("{e:#}"));
-        });
-    });
-    Ok(json!(job()))
 }
 
 /// Tells the running app that the settings changed, so it reads them again.

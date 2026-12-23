@@ -532,46 +532,47 @@ pub fn wants_tour(text: &str) -> bool {
     TOUR_STARTS.iter().any(|t| starts_with_words(&plain, t))
 }
 
-/// Words that ask about the whole screen rather than the window in front, written as
-/// `apps::plain` leaves them (without "the", "el" or "la").
+/// Words that can only mean every window or monitor, written as `apps::plain` leaves them
+/// (without "the", "el" or "la"). Such a question sends pictures of every monitor and the text of
+/// several windows, so words that may as well mean the window in front are not here: "this error
+/// on screen", "my screen", "what do you see".
 const SCREEN_PHRASES: &[&str] = &[
-    "my screen",
     "my screens",
     "both screens",
+    "all screens",
+    "all my screens",
     "my monitors",
     "both monitors",
-    "can you see",
-    "do you see",
-    "what do you see",
-    "mis pantallas",
-    "ambas pantallas",
-    "dos pantallas",
-    "mis monitores",
-    "puedes ver",
-    "que ves",
-    "ves mi",
-    "ves mis",
-    "on screen",
+    "all monitors",
     "whole screen",
     "entire screen",
     "all my windows",
-    "my open windows",
+    "all windows",
+    "all open windows",
     "windows i have open",
     "what do i have open",
     "what i have open",
-    "whats open",
-    "what is open",
-    "mi pantalla",
-    "en pantalla",
+    "everything i have open",
+    "mis pantallas",
+    "ambas pantallas",
+    "dos pantallas",
+    "todas las pantallas",
+    "mis monitores",
     "toda pantalla",
-    "tengo abierto",
-    "tengo abierta",
-    "tengo abiertas",
-    "tengo abiertos",
-    "todas mis ventanas",
+    "todo pantalla",
     "mis ventanas",
+    "todas las ventanas",
     "ventanas abiertas",
+    "ventanas tengo abiertas",
+    "lo que tengo abierto",
+    "dime que tengo abierto",
+    "decirme que tengo abierto",
+    "digas que tengo abierto",
 ];
+
+/// The same, only when the request begins with them: further in, "the document I have open" is
+/// one window's.
+const SCREEN_STARTS: &[&str] = &["que tengo abierto", "y que tengo abierto"];
 
 /// The answer to "shall I send it?": `Some(true)` only for a plain yes, `Some(false)` for a plain
 /// no, `None` for anything else ("yes, but change the date", "send it to Pedro instead"), which is
@@ -669,7 +670,7 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     yes.then_some(true)
 }
 
-/// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
+/// Whether a question is about the whole screen: "what do I have open?", "resume mis ventanas".
 /// A command or a lesson that only mentions it is not one ("cambia el fondo de mi pantalla",
 /// "enséñame a compartir mi pantalla").
 pub fn wants_screen(text: &str) -> bool {
@@ -677,9 +678,24 @@ pub fn wants_screen(text: &str) -> bool {
         return false;
     }
     let plain = format!(" {} ", apps::plain(text));
+    let spoken = without_fillers(text);
+    // "How do I use the whole screen?", "where is close all windows?" and what is "in this"
+    // menu ask about the window in front.
+    let asks_how = ["como", "donde", "how", "where"]
+        .iter()
+        .any(|w| starts_with_words(&spoken, w));
+    let about_one = [
+        "en este", "en esta", "in this", "boton", "opcion", "button", "option",
+    ]
+    .iter()
+    .any(|p| plain.contains(&format!(" {p} ")));
+    if asks_how || about_one {
+        return false;
+    }
     SCREEN_PHRASES
         .iter()
         .any(|p| plain.contains(&format!(" {p} ")))
+        || SCREEN_STARTS.iter().any(|p| starts_with_words(&spoken, p))
 }
 
 /// Whether a request names a window by one of `labels` (its app or the end of its title), as
@@ -1025,7 +1041,41 @@ mod tests {
     fn questions_about_both_screens_are_about_the_screen() {
         assert!(wants_screen("Can you see both of my screens?"));
         assert!(wants_screen("¿Puedes ver mis dos pantallas?"));
-        assert!(wants_screen("¿Qué ves?"));
+    }
+
+    #[test]
+    fn only_unambiguous_words_mean_the_whole_screen() {
+        for all in [
+            "¿Qué tengo abierto?",
+            "Resume toda la pantalla",
+            "¿Qué hay en mis ventanas?",
+            "Summarize the whole screen",
+            "What do I have open?",
+        ] {
+            assert!(wants_screen(all), "{all}");
+        }
+        for front in [
+            "¿Qué dice este error en pantalla?",
+            "¿Qué ves?",
+            "Summarize my screen",
+            "¿Qué hay en la pantalla?",
+            "What is on screen?",
+            "¿Puedes ver mi pantalla?",
+            "Dime cómo se llama el documento que tengo abierto",
+            "What is open in this menu?",
+            "¿Cómo pongo el video en toda la pantalla?",
+            "How do I make it use the whole screen?",
+            "¿Dónde está la opción de cerrar todas las ventanas?",
+            "Where is the option to close all windows?",
+            "¿Dónde cambio la resolución de mis pantallas?",
+            "¿Qué hace el botón de ordenar mis ventanas?",
+            "¿Qué tengo abierto en este menú?",
+            "Where do I see all open windows in this app?",
+            "How do I open Windows settings?",
+            "What is my Windows version?",
+        ] {
+            assert!(!wants_screen(front), "{front}");
+        }
     }
 
     #[test]
@@ -1118,8 +1168,6 @@ mod tests {
         assert!(!wants_tour("Explícame este error"));
         assert!(wants_screen("What do I have open?"));
         assert!(wants_screen("Resume todo lo que tengo abierto"));
-        assert!(wants_screen("¿Qué hay en la pantalla?"));
-        assert!(wants_screen("Summarize my screen"));
         assert!(
             !wants_screen("Open the screen settings"),
             "no phrase about the screen"
@@ -1129,16 +1177,9 @@ mod tests {
             "Can you see both screens?",
             "¿Puedes decirme qué tengo abierto?",
             "Quiero que me digas qué tengo abierto",
-            "Busca el error en mi pantalla",
-            "Check my screen",
-            "Take a look at my screen",
-            "Ve mi pantalla y dime qué falla",
             "Enséñame lo que tengo abierto",
-            "Haz un resumen de mi pantalla",
-            "Can you make a summary of my screen?",
             "¿Puedes darme un resumen de lo que tengo abierto?",
             "Tell me how many windows I have open",
-            "Dime cómo se llama el documento que tengo abierto",
         ] {
             assert!(wants_screen(asks), "{asks}");
         }

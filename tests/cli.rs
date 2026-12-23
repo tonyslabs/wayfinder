@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    AtomEnum, ConnectionExt as _, CreateWindowAux, InputFocus, PropMode, WindowClass,
 };
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -57,7 +57,7 @@ fn finished(mut child: Running) -> bool {
 }
 
 #[test]
-fn snap_and_hotkey_from_the_terminal() {
+fn snap_ask_and_hotkey_from_the_terminal() {
     let spawned = Command::new("Xvfb")
         .args(["-displayfd", "1", "-screen", "0", "800x600x24"])
         .args(["-nolisten", "tcp"])
@@ -100,14 +100,19 @@ fn snap_and_hotkey_from_the_terminal() {
         assert!(started.elapsed() < Duration::from_secs(10), "no picom");
         std::thread::sleep(Duration::from_millis(50));
     }
-    for (title, left) in [("Public", 0), ("Secret", 300)] {
+    for (title, left, top) in [
+        ("Public", 0, 0),
+        ("Secret", 300, 0),
+        ("Diary", 0, 200),
+        ("KeePassXC", 300, 200),
+    ] {
         let id = conn.generate_id().unwrap();
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             id,
             root,
             left,
-            0,
+            top,
             200,
             100,
             0,
@@ -130,7 +135,9 @@ fn snap_and_hotkey_from_the_terminal() {
 
     let config = home.join("config.toml");
     let settings = include_str!("../config.example.toml")
-        .replace("blocked_windows = []", "blocked_windows = [\"Secret\"]");
+        .replace("blocked_windows = []", "blocked_windows = [\"Secret\"]")
+        .replace("private = []", "private = [\"Diary\"]");
+    assert!(settings.contains("Secret") && settings.contains("Diary"));
     std::fs::write(&config, settings).unwrap();
     let cli = |args: &[&str]| {
         let mut command = isolated(env!("CARGO_BIN_EXE_wayfinder-cli"), &display, &home);
@@ -159,6 +166,116 @@ fn snap_and_hotkey_from_the_terminal() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("blocked_windows"));
     assert!(!secret.exists());
+
+    // The key is made up: a request that got past the gate would fail, not answer. Diary is
+    // listed private; the other two are blocked, one by the list and one as a password manager.
+    for (window, said) in [
+        ("Diary", "private"),
+        ("Secret", "blocked"),
+        ("KeePassXC", "blocked"),
+    ] {
+        let asked = cli(&["ask", "where is it", "--window", window, "--no-overlay"])
+            .env("GEMINI_API_KEY", "test-key-0123456789abcdef")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&asked.stdout);
+        assert!(asked.status.success(), "{window}: {asked:?}");
+        assert!(
+            out.contains(&format!("the window is {said}")),
+            "{window}: {out}"
+        );
+    }
+
+    // A recording of something said: a tone between two silences.
+    let wav = home.join("tone.wav");
+    let samples: Vec<f32> = (0..16_000 * 6)
+        .map(|i| {
+            let said = (8_000..40_000).contains(&i);
+            let tone = (i as f32 * 0.17).sin() * 0.4;
+            if said { tone } else { 0.0 }
+        })
+        .collect();
+    std::fs::write(&wav, wayfinder::audio::wav(&samples)).unwrap();
+    let public = conn
+        .query_tree(root)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .children
+        .into_iter()
+        .find(|&w| {
+            let name = conn.get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64);
+            name.unwrap().reply().unwrap().value == b"Public"
+        })
+        .unwrap();
+    let rename = |title: &str| {
+        conn.change_property8(
+            PropMode::REPLACE,
+            public,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+    };
+    // The window goes to a blocked page while the user talks: what was said is not sent.
+    let mut listening = cli(&["listen", "--window", "Public", "--no-overlay"])
+        .env("GEMINI_API_KEY", "test-key-0123456789abcdef")
+        .env("WAYFINDER_FAKE_MIC", &wav)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(listening.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("as the microphone") {
+        line.clear();
+        assert!(log.read_line(&mut line).unwrap() > 0, "it never listened");
+    }
+    rename("Secret");
+    let out = listening.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("the window is blocked"), "{said}");
+    rename("Public");
+
+    // Esc cancels the request of `run` that is under way.
+    let pressed = |keys: &str| {
+        isolated("xdotool", &display, &home)
+            .args(["key", keys])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    conn.set_input_focus(InputFocus::PARENT, public, x11rb::CURRENT_TIME)
+        .unwrap();
+    conn.get_input_focus().unwrap().reply().unwrap();
+    let mut running = cli(&["run", "--times", "1", "--no-overlay"])
+        .env("GEMINI_API_KEY", "test-key-0123456789abcdef")
+        .env("WAYFINDER_FAKE_MIC", &wav)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(running.stdout.take().unwrap());
+    let mut log = BufReader::new(running.stderr.take().unwrap());
+    let running = Running(running);
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert!(line.contains("holding"), "{line}");
+    if pressed("ctrl+alt+space") {
+        line.clear();
+        while !line.contains("as the microphone") {
+            line.clear();
+            assert!(log.read_line(&mut line).unwrap() > 0, "it never listened");
+        }
+        assert!(pressed("Escape"));
+        assert!(finished(running), "Esc ends the request");
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        assert!(rest.contains("Cancelled"), "{rest}");
+    } else {
+        missing("xdotool");
+    }
 
     let mut hotkey = cli(&["hotkey", "Ctrl+Alt+Space", "--times", "1"])
         .stdout(Stdio::piped())

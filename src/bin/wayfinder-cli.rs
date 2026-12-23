@@ -1,33 +1,36 @@
-//! `wayfinder-cli.exe`: Wayfinder's pipeline driven from a terminal, to try it, debug it and
-//! measure models. The resident app is `wayfinder.exe`.
+//! `wayfinder-cli`: Wayfinder's pipeline driven from a terminal, to try it, debug it and
+//! measure models. The resident app is `wayfinder`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use log::info;
+use log::{info, warn};
 use serde::Deserialize;
 use tiny_skia::Pixmap;
-use wayfinder::brain::{Brain, Language, guess_language};
+use wayfinder::brain::{Brain, guess_language};
 use wayfinder::config::{self, CaptionSize, CaptionStyle, Config};
 use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
-use wayfinder::platform::hotkey::Hotkeys;
-use wayfinder::servers::{Server, Servers};
+use wayfinder::platform::hotkey::{ESCAPE, Hotkeys};
+use wayfinder::strings;
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, claude, endpoint, screen, tts, wake};
+use wayfinder::{audio, gemini, logged, screen, tts, wake};
 
 const USAGE: &str = "\
-wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
+wayfinder-cli — Wayfinder from a terminal
 
 Usage:
   wayfinder-cli ask \"<request>\"         point at what a typed request needs in the foreground window,
                                         or answer a question about what it shows in words
   wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking
-  wayfinder-cli do \"<task>\"             carry a task out step by step (risky steps stop: only the
-                                        tray app can wait for your own click)
+  wayfinder-cli run                     hold the hotkey of the settings: press it, ask aloud, get the
+                                        answer. Again while listening: the request is complete; again
+                                        while thinking, or Esc at any point: cancel. Ctrl+C ends; --times N after N requests
   wayfinder-cli bench <questions.toml>  ask a list of questions and count the right answers
   wayfinder-cli uia                     list the foreground window's accessibility elements
   wayfinder-cli windows                 list the open windows a task can switch to, front first
@@ -48,23 +51,12 @@ Usage:
   wayfinder-cli mics                    list the microphones (for `microphone` in the settings)
   wayfinder-cli lessons                 list what Wayfinder learned from your clicks and corrections
   wayfinder-cli forget                  delete everything it learned
-  wayfinder-cli servers                 start the model servers, wait for Enter, stop them
   wayfinder-cli wake listen             listen for the wake words and say when one is heard
   wayfinder-cli wake test <file.wav>…   score recordings with the wake words: where each is heard
   wayfinder-cli wake record <name>      record your voice for a wake word, to train it with
                                         train/wake.py (it stays on this computer)
   wayfinder-cli say \"<sentence>\"        say it with the voice in the settings ([voice]); --out <file.wav> saves it
-  wayfinder-cli voices                  list the voices installed in Windows
-  wayfinder-cli setup                   what this PC needs (programs, models) for its graphics card
-  wayfinder-cli setup --yes             download it, check each file's SHA-256 and set the paths;
-                                        or name the downloads: wayfinder-cli setup whisper-turbo
-  wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
-                                        it when asked (it is not shown), or copy it first
-  wayfinder-cli cloud key \"<model>\"   save the key of that model's OpenAI-compatible endpoint
-  wayfinder-cli cloud status            the keys, the cloud models and what they cost this month
-  wayfinder-cli cloud test              one short question to a cloud model (--model picks one),
-                                        to check its key and endpoint
-  wayfinder-cli cloud forget [<model>]  delete the saved key (Anthropic's, or that endpoint's)
+  wayfinder-cli voices                  list the voices of the system
 
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
@@ -76,19 +68,21 @@ Options:
                    let screenshots and screen recordings see the overlay (for recording demos)
   --times N        listen: take N requests in a row (a correction needs the request before it);
                    wake record: how many times to say the name (default 30)
-  --model <name>   use this model from the settings instead of the one picked in the menu
-  --config <path>  settings file (default %APPDATA%\\wayfinder\\config.toml)
+  --model <name>   ask this Gemini model instead of the settings' ([gemini] model)
+  --config <path>  settings file (default ~/.config/wayfinder/config.toml)
 
-`listen` plays the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set
+The key of Gemini is read from GEMINI_API_KEY or ~/.config/wayfinder/env (mode 0600).
+`listen` and `run` play the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set
 (several, separated by `;`, one per request).
 ";
 
 fn main() {
-    env_logger::Builder::from_env(
+    // SAFETY: nothing else runs yet: no thread reads the environment.
+    unsafe { gemini::take_env_key() };
+    let mut log = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn"),
-    )
-    .format_timestamp_millis()
-    .init();
+    );
+    logged::start(log.format_timestamp_millis());
     if let Err(e) = run(std::env::args().skip(1).collect()) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -108,7 +102,6 @@ struct Args {
     times: usize,
     out: Option<PathBuf>,
     model: Option<String>,
-    yes: bool,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -125,7 +118,6 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         times: 0,
         out: None,
         model: None,
-        yes: false,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -145,7 +137,6 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--out" => args.out = Some(iter.next().context("--out needs a file")?.into()),
             "--model" => args.model = Some(iter.next().context("--model needs a model's name")?),
             "--visible-to-capture" => args.visible_to_capture = true,
-            "--yes" => args.yes = true,
             "-h" | "--help" => args.command = "help".into(),
             _ if args.command.is_empty() => args.command = arg,
             _ => args.positional.push(arg),
@@ -156,11 +147,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
 
 fn run(raw: Vec<String>) -> Result<()> {
     // Never echo a key back: an error message would put it on screen a second time.
-    if raw.iter().any(|arg| arg.contains("sk-ant-")) {
+    if raw.iter().any(|arg| looks_like_a_key(arg)) {
         bail!(
-            "that looks like an Anthropic API key: never put it on the command line, where the \
-             shell's history keeps it in plain text. Run `wayfinder-cli cloud key` and paste it when \
-             asked, and delete that line from the history (or the key, in the Claude Console)."
+            "that looks like a Gemini API key: never put it on the command line, where the shell's \
+             history and the list of processes show it. Put it in ~/.config/wayfinder/env (mode \
+             0600), delete that line from the history, and make a new key."
         );
     }
     let args = parse_args(raw)?;
@@ -195,25 +186,18 @@ fn run(raw: Vec<String>) -> Result<()> {
             cmd_ask(config_path, &request, &args)
         }
         "listen" => cmd_listen(config_path, &args),
-        "setup" => cmd_setup(&config_path, &args),
-        "do" => {
-            let task = args.positional.join(" ");
-            if task.trim().is_empty() {
-                bail!(
-                    "do needs a task, for example: wayfinder-cli do \"switch to scientific mode\""
-                );
-            }
-            let mut assistant = assistant(config_path, &args)?;
-            let window = target(&args)?;
-            let outcome = assistant.do_typed(&task, window, &Flags::default());
-            report(outcome, assistant)
-        }
+        "run" => cmd_run(config_path, &args),
+        "do" => wayfinder::platform::not_yet("do (clicking and typing)"),
         "bench" => {
             let file = args
                 .positional
                 .first()
                 .context("bench needs a questions file")?;
-            cmd_bench(&Config::load(&config_path)?, file, args.sight)
+            let mut config = Config::load(&config_path)?;
+            if let Some(model) = &args.model {
+                config.gemini.model = model.clone();
+            }
+            cmd_bench(&config, file, args.sight)
         }
         "mics" => {
             for (i, name) in audio::microphones()?.iter().enumerate() {
@@ -221,7 +205,6 @@ fn run(raw: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
-        "servers" => cmd_servers(&Config::load(&config_path)?),
         "lessons" => {
             let lessons = Lessons::load();
             if lessons.items.is_empty() {
@@ -275,74 +258,10 @@ fn run(raw: Vec<String>) -> Result<()> {
             cmd_say(&Config::load(&config_path)?, &text, args.out.as_deref())
         }
         "voices" => {
-            for (name, language) in tts::windows_voices()? {
+            for (name, language) in tts::voices()? {
                 println!("{name}  ({language})");
             }
-            println!(
-                "\nKokoro's voices are named in its documentation: af_heart, am_michael, ef_dora, em_alex…"
-            );
             Ok(())
-        }
-        "cloud" => {
-            let config = Config::load(&config_path)?;
-            match args.positional.first().map(String::as_str) {
-                Some("key") if args.positional.len() > 1 => {
-                    let model = endpoint_model(&config, &args.positional[1])?;
-                    eprint!(
-                        "Paste the API key for {} (it is not shown) and press Enter: ",
-                        endpoint::host(&model.base_url)
-                    );
-                    let key = claude::read_hidden_line()?;
-                    endpoint::store_key(&model.base_url, &key)?;
-                    println!(
-                        "Saved in the Windows Credential Manager as \"{}\" (only your Windows user \
-                         can read it).",
-                        endpoint::credential(&model.base_url)
-                    );
-                    Ok(())
-                }
-                Some("forget") if args.positional.len() > 1 => {
-                    let model = endpoint_model(&config, &args.positional[1])?;
-                    if endpoint::forget_key(&model.base_url) {
-                        println!("The saved key was deleted.");
-                    } else {
-                        println!("There was no saved key.");
-                    }
-                    Ok(())
-                }
-                Some("key") => {
-                    let (key, from_clipboard) = match claude::take_key_from_clipboard() {
-                        Some(key) => (key, true),
-                        None => {
-                            eprint!("Paste the API key (it is not shown) and press Enter: ");
-                            (claude::read_hidden_line()?, false)
-                        }
-                    };
-                    claude::store_key(&key)?;
-                    println!(
-                        "Saved in the Windows Credential Manager as \"{}\" (only your Windows user \
-                         can read it).{}",
-                        claude::CREDENTIAL,
-                        if from_clipboard {
-                            " The clipboard was emptied."
-                        } else {
-                            ""
-                        }
-                    );
-                    Ok(())
-                }
-                Some("forget") => {
-                    if claude::forget_key() {
-                        println!("The saved key was deleted.");
-                    } else {
-                        println!("There was no saved key.");
-                    }
-                    Ok(())
-                }
-                Some("status") => cmd_cloud_status(&config),
-                Some("test") => cmd_cloud_test(&config, args.model.as_deref()),
-                _ => bail!("cloud needs key, status, test or forget\n\n{USAGE}"),
-            }
         }
         "" | "help" => {
             print!("{USAGE}");
@@ -657,7 +576,13 @@ fn cmd_snap(file: &str, config: &Config, mut window: uia::ForegroundWindow) -> R
         voice::is_blocked(config, w)
             .then(|| "this window is on blocked_windows: it is not pictured".to_string())
     };
-    let png = screen::read_picture(&mut window, u32::MAX, &blocked)?;
+    let hidden = |w: &uia::ForegroundWindow| voice::is_blocked(config, w);
+    let rules = screen::Pictures {
+        hidden: &hidden,
+        terminals: config.capture_terminals,
+        say: strings::interface(&config.ui_language),
+    };
+    let png = screen::read_picture(&mut window, u32::MAX, &blocked, &rules)?;
     write_new(std::path::Path::new(file), &png)?;
     println!(
         "\"{}\" saved to {file} in {} ms",
@@ -680,21 +605,6 @@ fn write_new(file: &std::path::Path, contents: &[u8]) -> Result<()> {
         .with_context(|| format!("could not create {}", file.display()))
 }
 
-fn cmd_servers(config: &Config) -> Result<()> {
-    let model = voice::chosen_model(config);
-    config.check_paths(&model)?;
-    let mut servers = Servers::new(config, &model);
-    servers.llama.ensure_running()?;
-    servers.whisper.ensure_running()?;
-    println!(
-        "Both servers are ready ({}). Press Enter to stop them.",
-        model.name
-    );
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(())
-}
-
 fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
     let config = Config::load(&config_path)?;
     let overlay = if args.overlay {
@@ -714,42 +624,18 @@ fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.sight = args.sight;
     if let Some(model) = &args.model {
-        assistant.use_model(model)?;
+        assistant.use_model(model);
     }
     Ok(assistant)
 }
 
 fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result<()> {
     let lang = guess_language(text);
-    let c = &config.voice;
-    let text = tts::speakable(text);
-    let voice = match lang {
-        Language::English => &c.english,
-        Language::Spanish => &c.spanish,
-    };
     let started = Instant::now();
-    let wav = if c.engine.eq_ignore_ascii_case("kokoro") {
-        let mut speaking = config.clone();
-        speaking.voice.speak = true;
-        let mut server = Server::kokoro(&speaking)
-            .context("the Kokoro voice needs python and kokoro_models in [voice]")?;
-        server.ensure_running()?;
-        info!("Kokoro loaded in {} ms", started.elapsed().as_millis());
-        let made = Instant::now();
-        let kokoro = tts::Kokoro {
-            url: server.base_url(),
-            running: server.running().context("the Kokoro server ended")?,
-        };
-        let wav = tts::kokoro_wav(&kokoro, &text, lang, voice, c.speed)?;
-        info!("said in {} ms", made.elapsed().as_millis());
-        wav
-    } else {
-        tts::windows_wav(&text, lang, voice, c.speed)?
-            .with_context(|| format!("Windows has no {lang:?} voice installed"))?
-    };
+    let wav = tts::synthesize(&tts::speakable(text), lang, &config.voice)?
+        .with_context(|| format!("there is no {lang:?} voice"))?;
     println!(
-        "{} voice, {lang:?}: {} KB in {} ms",
-        c.engine,
+        "{lang:?}: {} KB in {} ms",
         wav.len() / 1024,
         started.elapsed().as_millis()
     );
@@ -760,237 +646,9 @@ fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result
     Ok(())
 }
 
-fn cmd_cloud_status(config: &Config) -> Result<()> {
-    let key = if claude::stored_key().is_some() {
-        format!(
-            "saved in the Credential Manager (\"{}\")",
-            claude::CREDENTIAL
-        )
-    } else if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
-        "from ANTHROPIC_API_KEY".to_string()
-    } else {
-        "none: run `wayfinder-cli cloud key` and paste it".to_string()
-    };
-    println!("API key: {key}");
-    let models: Vec<_> = config
-        .model_choices()
-        .into_iter()
-        .filter(|m| m.is_claude())
-        .collect();
-    if models.is_empty() {
-        println!("Claude models: none in the settings (a [[models]] entry with claude = \"…\")");
-    }
-    for m in &models {
-        match m.prices().or_else(|| claude::known_prices(&m.claude)) {
-            Some(p) => println!(
-                "{} ({}): US${} in, US${} out per million tokens",
-                m.name, m.claude, p.input, p.output
-            ),
-            None => println!("{} ({}): price unknown, it will not run", m.name, m.claude),
-        }
-    }
-    for m in config.model_choices().iter().filter(|m| m.is_endpoint()) {
-        let key = if endpoint::stored_key(&m.base_url).is_some() {
-            "key saved"
-        } else if endpoint::is_loopback(&m.base_url) {
-            "on this PC, no key needed"
-        } else {
-            "no key: wayfinder-cli cloud key \"<model>\""
-        };
-        let cost = match m.prices() {
-            Some(p) if !m.is_remote() => format!("free here (prices ignored: US${} in)", p.input),
-            Some(p) => format!("US${} in, US${} out per million tokens", p.input, p.output),
-            None if m.is_remote() => "price not set: not counted toward the limit".to_string(),
-            None => "free, on this PC".to_string(),
-        };
-        println!(
-            "{} ({} at {}): {key}; {cost}",
-            m.name,
-            m.api_model,
-            endpoint::host(&m.base_url)
-        );
-    }
-    let spend = claude::Spend::load()?;
-    println!(
-        "{}: US${:.5} of US${:.2} ({} answers, {} tokens in, {} out)",
-        spend.month,
-        spend.usd,
-        config.claude.monthly_limit_usd,
-        spend.requests,
-        spend.input_tokens,
-        spend.output_tokens
-    );
-    Ok(())
-}
-
-/// The `[[models]]` entry with an OpenAI-compatible endpoint whose name contains `name`.
-fn endpoint_model(config: &Config, name: &str) -> Result<config::ModelChoice> {
-    config
-        .model_choices()
-        .into_iter()
-        .filter(|m| m.is_endpoint())
-        .find(|m| m.name.to_lowercase().contains(&name.to_lowercase()))
-        .with_context(|| {
-            format!("no model with an endpoint (base_url) in the settings is called {name:?}")
-        })
-}
-
-/// One short question, to check the key and see what an answer takes.
-fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
-    let model = config
-        .model_choices()
-        .into_iter()
-        .filter(|m| m.is_claude() || m.is_endpoint())
-        .find(|m| name.is_none_or(|n| m.name.to_lowercase().contains(&n.to_lowercase())))
-        .context(
-            "no cloud model in the settings (a [[models]] entry with claude = \"…\" or base_url)",
-        )?;
-    const SYSTEM: &str = "You check that a connection works. Answer only with the JSON asked for.";
-    const SCHEMA: &str =
-        r#"{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}"#;
-    let question = [
-        serde_json::json!({ "type": "text", "text": "Say hello in Spanish, in five words or fewer." }),
-    ];
-    let started = Instant::now();
-    let answer = if model.is_endpoint() {
-        endpoint::Endpoint::new(&model, config.claude.monthly_limit_usd)?
-            .ask(SYSTEM, &question, SCHEMA, 100)?
-    } else {
-        claude::Claude::new(
-            &model.claude,
-            model.prices(),
-            config.claude.monthly_limit_usd,
-        )?
-        .ask(
-            SYSTEM,
-            &question,
-            SCHEMA,
-            false,
-            100,
-            &std::sync::atomic::AtomicBool::new(false),
-        )?
-    };
-    println!(
-        "{} answered in {} ms: {answer}",
-        model.name,
-        started.elapsed().as_millis()
-    );
-    let spend = claude::Spend::load()?;
-    println!(
-        "{}: US${:.5} of US${:.2}",
-        spend.month, spend.usd, config.claude.monthly_limit_usd
-    );
-    Ok(())
-}
-
-/// The first-run setup in the terminal: what would be downloaded, and with `--yes` (or ids named
-/// after `setup`), the downloads and the settings.
-fn cmd_setup(config_path: &std::path::Path, args: &Args) -> Result<()> {
-    use wayfinder::setup;
-    let config = Config::load(config_path)?;
-    let gpus = setup::gpus();
-    let plan = setup::plan(&config, &gpus);
-    match &plan.gpu {
-        Some(g) => println!(
-            "Graphics card: {} ({:?}, {} MB)",
-            g.name, g.vendor, g.vram_mb
-        ),
-        None => println!("Graphics card: none found"),
-    }
-    if !plan.local_fits {
-        println!(
-            "The local screen model needs more of the card's memory than there is: a Claude model \
-             or an endpoint is the better choice (it is still offered)."
-        );
-    }
-    let mb = |b: u64| b as f64 / 1_048_576.0;
-    let wanted: Vec<&str> = args.positional.iter().map(String::as_str).collect();
-    let chosen: Vec<&setup::Item> = plan
-        .items
-        .iter()
-        .filter(|i| {
-            if wanted.is_empty() {
-                i.chosen
-            } else {
-                wanted.contains(&i.download.id)
-            }
-        })
-        .collect();
-    for i in &plan.items {
-        let mark = if chosen.iter().any(|c| c.download.id == i.download.id) {
-            "download"
-        } else if i.have.is_some() {
-            "have"
-        } else {
-            "skip"
-        };
-        println!(
-            "  [{mark:<8}] {:<16} {:>8.1} MB  {}{}",
-            i.download.id,
-            mb(i.download.size),
-            i.download.label,
-            i.have
-                .as_ref()
-                .map(|p| format!(" — {}", p.display()))
-                .unwrap_or_default()
-        );
-    }
-    // Others by id, beyond the plan (another Whisper or quantization).
-    for id in &wanted {
-        if !plan.items.iter().any(|i| i.download.id == *id) {
-            let d = setup::by_id(id).with_context(|| format!("there is no download {id:?}"))?;
-            println!(
-                "  [download] {:<16} {:>8.1} MB  {}",
-                d.id,
-                mb(d.size),
-                d.label
-            );
-        }
-    }
-    let downloads: Vec<&'static setup::Download> = if wanted.is_empty() {
-        chosen.iter().map(|i| i.download).collect()
-    } else {
-        wanted
-            .iter()
-            .map(|id| setup::by_id(id).with_context(|| format!("there is no download {id:?}")))
-            .collect::<Result<_>>()?
-    };
-    let total: u64 = downloads.iter().map(|d| d.size).sum();
-    println!("To download: {:.1} MB", mb(total));
-    if downloads.is_empty() {
-        println!("Nothing is missing.");
-        return Ok(());
-    }
-    if !args.yes && wanted.is_empty() {
-        println!("Run `wayfinder-cli setup --yes` to download it, or name the ids to download.");
-        return Ok(());
-    }
-    // The catalogue is still the Windows builds; it goes away in phase 4 (docs/LINUX.md).
-    if !downloads.is_empty() {
-        return wayfinder::platform::not_yet("setup");
-    }
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let mut got = Vec::new();
-    for d in downloads {
-        let shown = std::cell::Cell::new(0u64);
-        let progress = |done: u64, total: u64| {
-            let percent = done * 100 / total.max(1);
-            if percent != shown.get() {
-                shown.set(percent);
-                eprint!("\r{}: {percent}%   ", d.file);
-            }
-        };
-        let path = setup::fetch(d, &progress, &cancel)?;
-        eprintln!("\r{}: ready at {}", d.file, path.display());
-        got.push((d.part, path));
-    }
-    let new = setup::with_paths(&config, &got);
-    wayfinder::settings::write_config(config_path, &new)?;
-    println!(
-        "The settings now point at what was downloaded: {}",
-        config_path.display()
-    );
-    Ok(())
+/// Whether `arg` has the shape of a Google API key, or assigns one.
+fn looks_like_a_key(arg: &str) -> bool {
+    arg.contains("AIza") || arg.contains("GEMINI_API_KEY=")
 }
 
 fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
@@ -1017,6 +675,83 @@ fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
     let window = target(args)?;
     let outcome = assistant.ask(window, &Flags::default(), &phase, Mode::Teach);
     report(outcome, assistant)
+}
+
+/// What `run` is doing, as the hotkey's thread sees it.
+const WAITING: u8 = 0;
+const LISTENING: u8 = 1;
+const BUSY: u8 = 2;
+/// The id of Esc among the hotkeys.
+const ESCAPE_ID: i32 = 2;
+
+/// Holds the settings' hotkey: pressed, it takes a spoken request about the window in front.
+/// The resident app, with its tray, is not on Linux yet.
+fn cmd_run(config_path: PathBuf, args: &Args) -> Result<()> {
+    let mut assistant = assistant(config_path.clone(), args)?;
+    let keys = Config::load(&config_path)?.hotkey;
+    let (modifiers, key) = config::parse_hotkey(&keys)?;
+    // Each request has its own, so what one leaves behind never sees the next one's.
+    let current = Arc::new(Mutex::new(Arc::new(Flags::default())));
+    let state = Arc::new(AtomicU8::new(WAITING));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (heard, heard_state) = (current.clone(), state.clone());
+    let hotkeys = Hotkeys::new(Box::new(move |id| {
+        let mut flags = heard.lock().unwrap_or_else(|e| e.into_inner());
+        if id == ESCAPE_ID {
+            flags.cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+        match heard_state.compare_exchange(WAITING, BUSY, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                *flags = Arc::default();
+                let _ = tx.send(());
+            }
+            Err(LISTENING) => flags.stop_listening.store(true, Ordering::Relaxed),
+            Err(_) => flags.cancel.store(true, Ordering::Relaxed),
+        }
+    }))?;
+    hotkeys.add(1, modifiers, key)?;
+    println!("holding {keys}: press it and ask; Esc cancels (Ctrl+C to stop)");
+    let phase = |p: Phase| {
+        match p {
+            Phase::Listening => state.store(LISTENING, Ordering::SeqCst),
+            _ => state.store(BUSY, Ordering::SeqCst),
+        }
+        if p != Phase::Idle {
+            info!("{p:?}");
+        }
+    };
+    let mut requests = 0;
+    while rx.recv().is_ok() {
+        let flags = current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Escape is Wayfinder's only while a request runs.
+        if let Err(e) = hotkeys.add(ESCAPE_ID, 0, ESCAPE) {
+            warn!("Esc does not cancel this request: {e:#}");
+        }
+        // Edits to the settings apply without starting again.
+        let outcome = assistant
+            .reload()
+            .and_then(|()| {
+                if let Some(model) = &args.model {
+                    assistant.use_model(model);
+                }
+                uia::foreground_window()
+            })
+            .and_then(|window| assistant.ask(window, &flags, &phase, Mode::Teach));
+        if let Err(e) = hotkeys.remove(ESCAPE_ID) {
+            warn!("Esc could not be let go: {e:#}");
+        }
+        print_outcome(&outcome);
+        state.store(WAITING, Ordering::SeqCst);
+        requests += 1;
+        if args.times > 0 && requests >= args.times {
+            break;
+        }
+    }
+    if let Some(overlay) = assistant.take_overlay() {
+        overlay.finish();
+    }
+    Ok(())
 }
 
 fn print_outcome(outcome: &Result<Outcome>) {
@@ -1049,6 +784,8 @@ fn print_outcome(outcome: &Result<Outcome>) {
             }
             println!("  {ending:?}\n  total: {:.1} s", took.as_secs_f32());
         }
+        Ok(Outcome::Private) => println!("\nthe window is private: nothing of it was sent"),
+        Ok(Outcome::Blocked) => println!("\nthe window is blocked: nothing of it was read"),
         Ok(other) => println!("\n{other:?}"),
         Err(e) => eprintln!("error: {e:#}"),
     }
@@ -1107,15 +844,18 @@ fn is_right(mark: &Mark, wanted: &[Rect]) -> bool {
 fn cmd_bench(config: &Config, file: &str, sight: Sight) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
     let questions: Questions = toml::from_str(&text).with_context(|| format!("in {file}"))?;
-    let model = voice::chosen_model(config);
-    let mut servers = Servers::new(config, &model);
-    servers.llama.ensure_running()?;
-    let brain = Brain::new(servers.llama.base_url(), &config.name);
-    println!("{} — {:?}\n", model.name, sight);
+    let gemini = Arc::new(gemini::Gemini::new(&config.gemini)?);
+    println!("{} — {:?}\n", gemini.model(), sight);
+    let brain = Brain::new(gemini, &config.name);
+    // What is read of a window goes to Gemini: never a blocked or private one.
+    let unsendable = |w: &uia::ForegroundWindow| voice::unsendable(config, w);
 
     let (mut right, mut total_ms) = (0, 0u128);
     for q in &questions.question {
         let window = uia::find_window(&q.window)?;
+        if let Some(why) = unsendable(&window) {
+            bail!("\"{}\": {why}", q.window);
+        }
         // Every element, to know where the right ones are.
         let all = uia::snapshot(window.clone(), 2000)?;
         let wanted: Vec<Rect> = all
@@ -1130,8 +870,8 @@ fn cmd_bench(config: &Config, file: &str, sight: Sight) -> Result<()> {
         let started = Instant::now();
         let mut question = teach::Question::new(&q.ask, guess_language(&q.ask));
         question.sight = sight;
-        let found = teach::find(&brain, config, &question, window, &mut || Ok(true))?
-            .context("cancelled")?;
+        question.blocked = &unsendable;
+        let found = teach::find(&brain, config, &question, window)?;
         let ms = started.elapsed().as_millis();
         total_ms += ms;
         let ok = found.mark.as_ref().is_some_and(|m| is_right(m, &wanted));
@@ -1386,6 +1126,17 @@ mod tests {
         assert_eq!(args.positional.join(" "), "where is it");
         assert_eq!(args.delay, Duration::from_millis(500));
         assert_eq!(args.sight, Sight::Screenshot);
+    }
+
+    #[test]
+    fn a_key_on_the_command_line_is_refused_and_not_echoed() {
+        let key = "AIzaSyNotARealKey0123456789";
+        for args in [vec!["ask", key], vec!["--model", key, "ask", "x"]] {
+            let error = run(args.into_iter().map(String::from).collect())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("command line") && !error.contains(key));
+        }
     }
 
     #[test]

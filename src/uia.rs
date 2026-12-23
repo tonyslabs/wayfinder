@@ -401,11 +401,6 @@ pub(crate) fn process_name(pid: u32) -> Result<String> {
         .into_owned())
 }
 
-/// The program a process runs, with its folder.
-pub(crate) fn process_path(pid: u32) -> Result<std::path::PathBuf> {
-    Ok(process::path(pid)?)
-}
-
 /// How long an app may take to give a control of its window, and then to answer about it, when
 /// Wayfinder reads it (Windows waits 2 and 20 seconds). A window that takes longer is read
 /// control by control.

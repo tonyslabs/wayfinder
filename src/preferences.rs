@@ -3,8 +3,7 @@
 //! ("remember that…", "recuerda que…", "de ahora en adelante…") or by hand, and emptied by "forget
 //! what I told you" / "olvida lo que te dije" or the icon's menu.
 //!
-//! Each line goes to the model as a note. It goes to Claude too when a Claude model answers, so
-//! it is no place for a password.
+//! Each line goes to Gemini as a note, so it is no place for a password.
 
 use std::path::PathBuf;
 

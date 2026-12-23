@@ -13,15 +13,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// The model that reads the screen and decides (llama.cpp's `llama-server`).
-    pub llama: LlamaConfig,
-    /// Speech recognition (whisper.cpp's `whisper-server`).
-    pub whisper: WhisperConfig,
+    /// Which Gemini models are asked.
+    pub gemini: GeminiConfig,
     /// What the assistant is called. It introduces itself with this name.
     pub name: String,
-    /// Minutes without a request before both model servers are stopped to free VRAM and RAM.
-    /// 0 keeps them loaded.
-    pub idle_unload_minutes: u64,
     /// Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
     pub screenshot_max_side: u32,
     /// Seconds the ring stays around what Wayfinder points at.
@@ -29,8 +24,12 @@ pub struct Config {
     /// The color of the rings, labels and answers, as `#RRGGBB`; empty for the default pink.
     pub accent: String,
     /// Windows Wayfinder must never read or touch: case-insensitive substrings of the window
-    /// title or of the process name (`notepad.exe`).
+    /// title or of the process name (`brave`). Password managers are blocked besides these.
     pub blocked_windows: Vec<String>,
+    /// Block the usual password managers and password prompts (`PASSWORD_MANAGERS`) too.
+    pub block_password_managers: bool,
+    /// Take pictures of terminals. Off: a terminal is never pictured, alone or on a monitor.
+    pub capture_terminals: bool,
     /// The key that starts a request: modifiers and a key joined by `+`, as `Ctrl+Alt+Space`.
     pub hotkey: String,
     /// The key that starts a "do it" request: Wayfinder carries the task out instead of pointing.
@@ -46,8 +45,6 @@ pub struct Config {
     pub microphone: String,
     /// The longest a spoken request may last, in seconds.
     pub max_listen_seconds: u64,
-    /// Models the tray menu can switch between. Empty: only `llama.model` and `llama.mmproj`.
-    pub models: Vec<ModelChoice>,
     /// The menu's language: "en", "es", or empty for Windows' display language. Answers always
     /// follow the language of the request.
     pub ui_language: String,
@@ -59,8 +56,6 @@ pub struct Config {
     pub wake: WakeConfig,
     /// Saying the answers out loud.
     pub voice: VoiceConfig,
-    /// Claude models in the Model menu (`claude` in a `[[models]]` entry).
-    pub claude: ClaudeConfig,
     /// Music and other media by voice.
     pub media: MediaConfig,
 }
@@ -86,62 +81,73 @@ impl Default for MediaConfig {
 pub struct VoiceConfig {
     /// Say the answers out loud as well as showing them. The icon's menu turns it off and on.
     pub speak: bool,
-    /// `windows` (the voices installed in Windows) or `kokoro` (Kokoro-82M, through Python).
-    pub engine: String,
-    /// The voice for English answers: part of a Windows voice's name ("Zira"), or a Kokoro voice
-    /// ("af_heart"). Empty: the first Windows voice for the language, or Kokoro's default.
+    /// The system voice for English answers: part of its name. Empty: the first for the language.
     pub english: String,
-    /// The same for Spanish answers ("Helena", "ef_dora").
+    /// The same for Spanish answers.
     pub spanish: String,
     /// 1.0 is the voice's own pace.
     pub speed: f32,
-    /// Kokoro: a Python that has kokoro-onnx (`pip install kokoro-onnx`).
-    pub python: PathBuf,
-    /// Kokoro: the folder with `kokoro-v1.0.onnx` and `voices-v1.0.bin`.
-    pub kokoro_models: PathBuf,
-    /// Kokoro: the local port of its server.
-    pub port: u16,
-    /// Kokoro: CPU threads (its server runs at low priority).
-    pub threads: u32,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             speak: false,
-            engine: "windows".into(),
             english: String::new(),
             spanish: String::new(),
             speed: 1.0,
-            python: PathBuf::new(),
-            kokoro_models: PathBuf::new(),
-            port: 8233,
-            threads: 2,
         }
     }
 }
 
-impl VoiceConfig {
-    pub fn uses_kokoro(&self) -> bool {
-        self.speak && self.engine.eq_ignore_ascii_case("kokoro")
-    }
-}
-
+/// Which Gemini models are asked. The key is not here (see `gemini`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ClaudeConfig {
-    /// Wayfinder stops asking Claude for the rest of the month once its answers have cost this
-    /// much, worked out from the token counts the API returns (US$).
-    pub monthly_limit_usd: f64,
+pub struct GeminiConfig {
+    /// Reads the screen and answers.
+    pub model: String,
+    /// Writes down what was said; when it cannot answer, `model` does.
+    pub transcribe_model: String,
+    /// Names and words to expect in what is said (apps, people, projects), as a hint.
+    pub vocabulary: Vec<String>,
 }
 
-impl Default for ClaudeConfig {
+impl Default for GeminiConfig {
     fn default() -> Self {
         Self {
-            monthly_limit_usd: 4.5,
+            model: "gemini-3.5-flash-lite".into(),
+            transcribe_model: "gemini-3.5-transcribe".into(),
+            vocabulary: Vec::new(),
         }
     }
 }
+
+/// Password managers and password prompts, blocked unless `block_password_managers` is off: by
+/// their program, class or title.
+pub const PASSWORD_MANAGERS: &[&str] = &[
+    "1password",
+    "authy",
+    "bitwarden",
+    "buttercup",
+    "dashlane",
+    "enpass",
+    "gcr-prompter",
+    "gnome-keyring",
+    "gnome.secrets",
+    "keepass",
+    "keeper password",
+    "kwalletd",
+    "kwalletmanager",
+    "lastpass",
+    "nordpass",
+    "pinentry",
+    "polkit",
+    "proton pass",
+    "protonpass",
+    "qtpass",
+    "seahorse",
+    "world.secrets",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,174 +198,29 @@ impl Default for JournalConfig {
     }
 }
 
-/// A model `llama-server` can load: the GGUF and its vision projector.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelChoice {
-    pub name: String,
-    pub model: PathBuf,
-    pub mmproj: PathBuf,
-    /// Extra `llama-server` arguments for this model only.
-    pub extra_args: Vec<String>,
-    /// A Claude model through the Anthropic API, such as `claude-haiku-5-5`, instead of the files
-    /// above: paid by use, and never asked about a window in the `private` list (a local model
-    /// answers those).
-    pub claude: String,
-    /// What the Claude model costs, in US$ per million tokens, when Wayfinder does not know it.
-    /// For an endpoint (below), what it costs: its answers then count toward the monthly limit.
-    pub input_price: Option<f64>,
-    pub output_price: Option<f64>,
-    /// An OpenAI-compatible endpoint instead of the files above (see `endpoint`): its address up
-    /// to `/v1`, such as `https://openrouter.ai/api/v1` or Ollama's `http://localhost:11434/v1`.
-    pub base_url: String,
-    /// The endpoint's name for the model (`openai/gpt-5-mini`, `qwen3-vl:8b`).
-    pub api_model: String,
-    /// The endpoint's model reads pictures. Without, answers in words come from the controls'
-    /// text alone, and a window with no controls to read cannot be pointed at.
-    pub vision: bool,
-    /// What else the endpoint is sent with every question, as it takes it: a reasoning model's
-    /// thinking turned off (`chat_template_kwargs = { enable_thinking = false }` for llama.cpp
-    /// and vLLM, `reasoning_effort = "minimal"` for OpenAI's reasoning models), or anything else
-    /// the provider documents.
-    pub extra_body: serde_json::Map<String, serde_json::Value>,
-}
-
-impl Default for ModelChoice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            model: PathBuf::new(),
-            mmproj: PathBuf::new(),
-            extra_args: Vec::new(),
-            claude: String::new(),
-            input_price: None,
-            output_price: None,
-            base_url: String::new(),
-            api_model: String::new(),
-            vision: true,
-            extra_body: serde_json::Map::new(),
-        }
-    }
-}
-
-impl ModelChoice {
-    /// Whether this choice is a Claude model through the API rather than a local file.
-    pub fn is_claude(&self) -> bool {
-        !self.claude.trim().is_empty()
-    }
-
-    /// Whether this choice is a model behind an OpenAI-compatible endpoint.
-    pub fn is_endpoint(&self) -> bool {
-        !self.is_claude() && !self.base_url.trim().is_empty()
-    }
-
-    /// Whether this choice runs in Wayfinder's own `llama-server`, from its files.
-    pub fn runs_here(&self) -> bool {
-        !self.is_claude() && !self.is_endpoint()
-    }
-
-    /// Whether its answers leave this PC: Claude, or an endpoint on another computer.
-    pub fn is_remote(&self) -> bool {
-        self.is_claude() || (self.is_endpoint() && !crate::endpoint::is_loopback(&self.base_url))
-    }
-
-    /// The prices set in the settings, when both are.
-    pub fn prices(&self) -> Option<crate::claude::Prices> {
-        Some(crate::claude::Prices {
-            input: self.input_price?,
-            output: self.output_price?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LlamaConfig {
-    pub server: PathBuf,
-    pub model: PathBuf,
-    pub mmproj: PathBuf,
-    pub port: u16,
-    pub context: u32,
-    /// Flash attention: `auto` leaves it to llama.cpp. On an RX 6600 with Vulkan, `off` read a
-    /// task step's prompt 1.6 times as fast (see the README).
-    pub flash_attention: FlashAttention,
-    /// Extra command-line arguments, passed as they are.
-    pub extra_args: Vec<String>,
-}
-
-/// llama-server's `--flash-attn`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FlashAttention {
-    /// Not passed: llama.cpp decides (and builds older than the `on|off|auto` flag still start).
-    #[default]
-    Auto,
-    On,
-    Off,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WhisperConfig {
-    pub server: PathBuf,
-    pub model: PathBuf,
-    pub port: u16,
-    /// Names and words Whisper should expect (apps, people, projects), as a hint.
-    pub vocabulary: Vec<String>,
-    pub extra_args: Vec<String>,
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
-            llama: LlamaConfig::default(),
-            whisper: WhisperConfig::default(),
+            gemini: GeminiConfig::default(),
             name: "Wayfinder".into(),
-            idle_unload_minutes: 30,
             screenshot_max_side: 1280,
             point_seconds: 10.0,
             accent: String::new(),
             blocked_windows: Vec::new(),
+            block_password_managers: true,
+            capture_terminals: false,
             hotkey: "Ctrl+Alt+Space".into(),
             do_hotkey: "Ctrl+Alt+Shift+Space".into(),
             max_steps: 12,
             do_thinking: true,
             microphone: String::new(),
             max_listen_seconds: 15,
-            models: Vec::new(),
             ui_language: String::new(),
             learn: true,
             journal: JournalConfig::default(),
             wake: WakeConfig::default(),
             voice: VoiceConfig::default(),
-            claude: ClaudeConfig::default(),
             media: MediaConfig::default(),
-        }
-    }
-}
-
-impl Default for LlamaConfig {
-    fn default() -> Self {
-        Self {
-            server: PathBuf::new(),
-            model: PathBuf::new(),
-            mmproj: PathBuf::new(),
-            port: 8231,
-            context: 8192,
-            flash_attention: FlashAttention::Auto,
-            extra_args: Vec::new(),
-        }
-    }
-}
-
-impl Default for WhisperConfig {
-    fn default() -> Self {
-        Self {
-            server: PathBuf::new(),
-            model: PathBuf::new(),
-            port: 8232,
-            vocabulary: Vec::new(),
-            extra_args: Vec::new(),
         }
     }
 }
@@ -429,7 +290,7 @@ impl Config {
             }
             std::fs::write(path, include_str!("../config.example.toml"))?;
             bail!(
-                "created {} from the example: fill in the paths to llama-server, whisper-server and the models, then run again",
+                "created {} from the example: check it, then run again",
                 path.display()
             );
         }
@@ -438,69 +299,23 @@ impl Config {
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
-    /// The models to choose from: `models`, or the one in `[llama]` when that list is empty.
-    pub fn model_choices(&self) -> Vec<ModelChoice> {
-        if !self.models.is_empty() {
-            return self.models.clone();
-        }
-        let name = self
-            .llama
-            .model
-            .file_stem()
-            .map_or_else(|| "model".to_string(), |s| s.to_string_lossy().into_owned());
-        vec![ModelChoice {
-            name,
-            model: self.llama.model.clone(),
-            mmproj: self.llama.mmproj.clone(),
-            ..ModelChoice::default()
-        }]
-    }
-
-    /// The local model for `chosen`: itself, or, when it is a Claude model, the first local one
-    /// in the list (it answers about private windows). `None` when there is no local model.
-    pub fn local_model(&self, chosen: &ModelChoice) -> Option<ModelChoice> {
-        if chosen.runs_here() {
-            return Some(chosen.clone());
-        }
-        self.model_choices().into_iter().find(|m| m.runs_here())
-    }
-
-    /// Every path the model servers need for `model`, checked before starting them.
-    pub fn check_paths(&self, model: &ModelChoice) -> Result<()> {
-        let mut required = vec![
-            ("whisper.server", &self.whisper.server),
-            ("whisper.model", &self.whisper.model),
-        ];
-        // A Claude model or an endpoint needs no local files of its own.
-        if model.runs_here() {
-            required.extend([
-                ("llama.server", &self.llama.server),
-                ("model", &model.model),
-                ("mmproj", &model.mmproj),
-            ]);
-        }
-        let missing: Vec<String> = required
-            .iter()
-            .filter(|(_, p)| p.as_os_str().is_empty() || !p.exists())
-            .map(|(name, p)| format!("{name} = {:?}", p.display().to_string()))
-            .collect();
-        if !missing.is_empty() {
-            bail!(
-                "these paths are empty or do not exist:\n  {}",
-                missing.join("\n  ")
-            );
-        }
-        Ok(())
-    }
-
     /// Whether a window must be left alone, by its title or its process file name.
     pub fn is_blocked(&self, title: &str, process: &str) -> bool {
         let title = title.to_lowercase();
         let process = process.to_lowercase();
-        self.blocked_windows.iter().any(|pattern| {
-            let pattern = pattern.to_lowercase();
-            !pattern.is_empty() && (title.contains(&pattern) || process.contains(&pattern))
-        })
+        let built_in: &[&str] = if self.block_password_managers {
+            PASSWORD_MANAGERS
+        } else {
+            &[]
+        };
+        self.blocked_windows
+            .iter()
+            .map(String::as_str)
+            .chain(built_in.iter().copied())
+            .any(|pattern| {
+                let pattern = pattern.to_lowercase();
+                !pattern.is_empty() && (title.contains(&pattern) || process.contains(&pattern))
+            })
     }
 }
 
@@ -508,8 +323,6 @@ impl Config {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    /// The name of the chosen model.
-    pub model: String,
     /// The wake word was turned off in the menu (it is on whenever the settings enable it).
     pub wake_off: bool,
     /// Spoken answers were turned off in the menu.
@@ -521,14 +334,10 @@ pub struct State {
     /// microphone is let go (a Bluetooth headset then keeps its stereo sound) and the hotkey
     /// calls Wayfinder. When nothing plays, the name is listened for as usual.
     pub wake_media_off: bool,
-    /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what
-    /// Whisper listens for, the replies and their voice. Empty until one is picked: the interface
+    /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what is
+    /// listened for, the replies and their voice. Empty until one is picked: the interface
     /// language (`ui_language`, or Windows').
     pub speech_language: String,
-    /// The voice picked in the menu for Spanish replies (see `tts::VOICES`); empty: the settings'.
-    pub voice_es: String,
-    /// The same for English replies.
-    pub voice_en: String,
     /// How fast a task's steps go, picked in the menu.
     pub pace: Pace,
     /// "Think before each step" was turned off in the menu (it follows `do_thinking` otherwise).
@@ -635,17 +444,8 @@ impl State {
     /// The language for everything, picked in the menu; before a pick, the interface language
     /// (`ui_setting` is the settings' `ui_language`). Never detected: Spanish is all Spanish.
     pub fn language(&self, ui_setting: &str) -> crate::brain::Language {
-        crate::brain::Language::from_whisper(&self.speech_language)
+        crate::brain::Language::parse(&self.speech_language)
             .unwrap_or_else(|| crate::strings::interface_language(ui_setting))
-    }
-
-    /// The voice picked in the menu for `lang`, if any.
-    pub fn voice(&self, lang: crate::brain::Language) -> Option<&str> {
-        let voice = match lang {
-            crate::brain::Language::Spanish => &self.voice_es,
-            crate::brain::Language::English => &self.voice_en,
-        };
-        (!voice.is_empty()).then_some(voice.as_str())
     }
 }
 
@@ -663,19 +463,6 @@ impl State {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("state.json"), serde_json::to_string_pretty(self)?)?;
         Ok(())
-    }
-
-    /// Which of `choices` was picked; the first one when none was. When the one picked is gone (or
-    /// has another name), the first that costs nothing: nobody chose a paid one.
-    pub fn model_index(&self, choices: &[ModelChoice]) -> usize {
-        if self.model.is_empty() {
-            return 0;
-        }
-        choices
-            .iter()
-            .position(|c| c.name == self.model)
-            .or_else(|| choices.iter().position(|c| !c.is_remote()))
-            .unwrap_or(0)
     }
 }
 
@@ -776,33 +563,40 @@ mod tests {
     }
 
     #[test]
-    fn without_a_models_list_the_llama_model_is_the_only_choice() {
-        let config = Config::parse("[llama]\nmodel = '/m/Holo.Q6_K.gguf'\n").unwrap();
-        let choices = config.model_choices();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0].name, "Holo.Q6_K");
-        let state = State {
-            model: "gone".into(),
-            ..Default::default()
-        };
-        assert_eq!(state.model_index(&choices), 0);
-    }
-
-    #[test]
     fn the_example_parses_and_keeps_the_defaults() {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
-        assert_eq!(config.idle_unload_minutes, 30);
-        assert_eq!(config.llama.port, 8231);
-        assert_eq!(config.whisper.port, 8232);
+        let defaults = GeminiConfig::default();
+        assert_eq!(config.gemini.model, defaults.model);
+        assert_eq!(config.gemini.transcribe_model, defaults.transcribe_model);
+        assert!(config.block_password_managers);
     }
 
     #[test]
     fn missing_fields_take_their_defaults() {
-        let config = Config::parse("idle_unload_minutes = 5\n[llama]\nport = 9000\n").unwrap();
-        assert_eq!(config.idle_unload_minutes, 5);
-        assert_eq!(config.llama.port, 9000);
-        assert_eq!(config.llama.context, 8192);
+        let config = Config::parse("max_steps = 5\n[gemini]\nmodel = 'gemini-x'\n").unwrap();
+        assert_eq!(config.max_steps, 5);
+        assert_eq!(config.gemini.model, "gemini-x");
+        assert_eq!(config.gemini.transcribe_model, "gemini-3.5-transcribe");
         assert_eq!(config.screenshot_max_side, 1280);
+    }
+
+    #[test]
+    fn password_managers_are_blocked_without_being_listed() {
+        // A list of the user's own does not replace them.
+        let config = Config::parse("blocked_windows = ['bank']").unwrap();
+        for (title, process) in [
+            ("Database - KeePassXC", "keepassxc"),
+            ("Vault", "Bitwarden"),
+            ("1Password", "1password"),
+            ("Unlock", "pinentry-gtk-2"),
+            ("Passwords and Keys", "seahorse"),
+            ("Secrets", "org.gnome.World.Secrets"),
+        ] {
+            assert!(config.is_blocked(title, process), "{title}");
+        }
+        assert!(!config.is_blocked("Notes", "mousepad"));
+        let off = Config::parse("block_password_managers = false").unwrap();
+        assert!(!off.is_blocked("Vault", "Bitwarden"));
     }
 
     #[test]
@@ -814,16 +608,5 @@ mod tests {
         assert!(config.is_blocked("Database - KEEPASS", "explorer.exe"));
         assert!(config.is_blocked("Home", "MyBankApp.exe"));
         assert!(!config.is_blocked("Notes", "notepad.exe"));
-    }
-
-    #[test]
-    fn check_paths_lists_what_is_missing() {
-        let config = Config::default();
-        let err = config
-            .check_paths(&config.model_choices()[0])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("llama.server"));
-        assert!(err.contains("whisper.model"));
     }
 }

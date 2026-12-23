@@ -130,9 +130,6 @@ pub struct Task<'a> {
     /// Told each window the task looks at, with each title it had, before anything read in it is
     /// used: a task may go through a private one.
     pub looked_at: Option<&'a dyn Fn(&ForegroundWindow)>,
-    /// Makes the sound of a question ahead of time (the send it reads back), so it is said the
-    /// moment it is asked.
-    pub ready: Option<&'a dyn Fn(&str)>,
     /// The first name, as it is shown, when names are on: a send nobody answered says that the
     /// name and "sí" still send it.
     pub wake_name: Option<String>,
@@ -383,12 +380,21 @@ fn steps_until_the_end(
             without_title_bar(&mut snapshot);
         }
         // Few controls (a game, a canvas, a remote desktop): the step is chosen from a picture
-        // of the window, and a click is a spot of it, when the model reads pictures. Without a
+        // of the window, and a click is a spot of it. Without a
         // picture, opening an app, switching windows and keys still work; a step that needs a
         // control ends the task.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
-        let picture = if bare && !task.teach && queue.is_empty() && brain.reads_pictures() {
-            match screen::read_picture(&mut window, task.screenshot_max_side, blocked) {
+        let picture = if bare && !task.teach && queue.is_empty() {
+            // TODO(phase 5): `blocked` notes what it is asked about; the windows around the one
+            // pictured want a predicate without effects, and `capture_terminals` the settings.
+            let hidden = |w: &ForegroundWindow| blocked(w).is_some();
+            let rules = screen::Pictures {
+                hidden: &hidden,
+                terminals: false,
+                say: strings::for_language(task.lang),
+            };
+            let side = task.screenshot_max_side;
+            match screen::read_picture(&mut window, side, blocked, &rules) {
                 Ok(png) => Some(png),
                 Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
                 Err(e) => {
@@ -480,35 +486,6 @@ fn steps_until_the_end(
                 };
                 // A lesson goes one pointer at a time.
                 if !task.teach {
-                    // A send planned: its question is made ahead, while the message is typed.
-                    if let Some(ready) = task.ready
-                        && task.ask.is_some()
-                    {
-                        let planned: Vec<&Step> = std::iter::once(&step).chain(&then).collect();
-                        if let Some(at) = planned.iter().position(|s| is_send_step(s)) {
-                            let typed = planned[..at]
-                                .iter()
-                                .rev()
-                                .find(|s| matches!(s.action.as_str(), "type" | "add" | "keys"));
-                            let enter = planned[at].action == "press";
-                            // Enter after typing a search is not a send (see `risky`).
-                            let search = enter
-                                && typed.is_some_and(|t| {
-                                    t.action != "keys"
-                                        && snapshot.elements.iter().any(|e| {
-                                            t.name.as_deref() == Some(e.name.as_str())
-                                                && is_search_field(e.kind, &e.name)
-                                        })
-                                });
-                            // Typed with keys, or not typed in this plan, the field Enter goes
-                            // to is only known once it has the focus: nothing is made ahead.
-                            let unknown = enter && typed.is_none_or(|t| t.action == "keys");
-                            let message = typed.map(|s| s.text.clone()).or(last_typed.clone());
-                            if !search && !unknown {
-                                ready(&send_question(say, &planned[at].reply, message.as_deref()));
-                            }
-                        }
-                    }
                     if !then.is_empty() {
                         planned_on = Some((window.hwnd, controls(&snapshot.elements)));
                     }
@@ -1512,7 +1489,7 @@ fn plan_spot(step: &Step, window: &Rect) -> Result<Planned, String> {
 }
 
 /// The element listed as `name` (see `brain::step_name`): the first interactive one of that name.
-/// A model not held to the list's names (Claude) may copy the whole line, `combobox "Search"`, or
+/// A model not held to the list's names may copy the whole line, `combobox "Search"`, or
 /// the name in quotes: the kind then picks among elements of that name.
 fn named<'a>(elements: &'a [UiElement], name: &str) -> Option<&'a UiElement> {
     let of = |wanted: &str| -> Vec<&'a UiElement> {
@@ -1757,15 +1734,6 @@ fn is_send(planned: &Planned) -> bool {
         } if action == "click" => sends(what_it_does(element)),
         Planned::ClickAt { label, .. } => sends(label),
         Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
-        _ => false,
-    }
-}
-
-/// `is_send`, for a step as the model planned it (before it is checked against the window).
-fn is_send_step(step: &Step) -> bool {
-    match step.action.as_str() {
-        "click" => step.name.as_deref().is_some_and(sends),
-        "press" => step.text.trim().eq_ignore_ascii_case("enter"),
         _ => false,
     }
 }
@@ -2140,7 +2108,7 @@ fn scroll_part(name: &str) -> Option<bool> {
 }
 
 /// The other windows a task may switch to, front first: none that `blocked` keeps out (blocked
-/// windows, and private ones for Claude).
+/// windows, and private ones).
 fn other_windows(window: &ForegroundWindow, blocked: Blocked) -> Vec<ForegroundWindow> {
     crate::uia::open_windows(OTHER_WINDOWS * 2)
         .into_iter()
@@ -2870,15 +2838,6 @@ mod tests {
             send_question(say, "Envío el formulario", Some("  ")),
             "Envío el formulario. ¿Lo envío?"
         );
-    }
-
-    #[test]
-    fn a_planned_send_is_known_before_it_is_checked() {
-        assert!(is_send_step(&step("click", Some(3), "")));
-        assert!(is_send_step(&step("press", None, "Enter")));
-        assert!(!is_send_step(&step("press", None, "Ctrl+A")));
-        assert!(!is_send_step(&step("click", Some(2), "")));
-        assert!(!is_send_step(&step("type", Some(3), "send")));
     }
 
     #[test]

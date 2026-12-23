@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::lessons::{Lessons, Recall};
 use crate::overlay::Mark;
 use crate::screen::{self, Blocked};
+use crate::strings;
 use crate::uia::{self, Rect, UiElement};
 
 /// Fewer elements, shorter prompt, faster answer; 80 covers a busy window.
@@ -56,6 +57,9 @@ pub struct Question<'a> {
     pub exclude: Vec<(&'a str, &'a str)>,
     /// Why the window must not be looked at, if it comes to that.
     pub blocked: Blocked<'a>,
+    /// Which other windows keep this one from being pictured; a predicate without effects.
+    /// `None`: those `blocked` refuses.
+    pub hidden: Option<&'a dyn Fn(&uia::ForegroundWindow) -> bool>,
 }
 
 impl<'a> Question<'a> {
@@ -68,6 +72,7 @@ impl<'a> Question<'a> {
             lessons: None,
             exclude: Vec::new(),
             blocked: &|_| None,
+            hidden: None,
         }
     }
 }
@@ -77,8 +82,7 @@ pub fn find(
     config: &Config,
     q: &Question,
     mut window: uia::ForegroundWindow,
-    wait_for_model: &mut dyn FnMut() -> Result<bool>,
-) -> Result<Option<Found>> {
+) -> Result<Found> {
     let started = Instant::now();
     let window_rect = window.rect;
     let mut snapshot = screen::read(&mut window, MAX_ELEMENTS, q.blocked)?;
@@ -113,7 +117,7 @@ pub fn find(
                 } else {
                     lesson.label.clone()
                 };
-                return Ok(Some(Found {
+                return Ok(Found {
                     answer: brain::Answer {
                         target: Target::Element(element.id),
                         reply,
@@ -124,7 +128,7 @@ pub fn find(
                     place: describe(element),
                     element: Some(element.clone()),
                     from_memory: true,
-                }));
+                });
             }
             Recall::Hints(hints) => {
                 for l in hints {
@@ -138,10 +142,6 @@ pub fn find(
         }
     }
 
-    // Memory did not know: the model is needed from here on (`false`: cancelled while loading).
-    if !wait_for_model()? {
-        return Ok(None);
-    }
     let mut answer = None;
     if q.sight == Sight::Auto && snapshot.elements.len() >= MIN_ELEMENTS {
         let a = brain.point_with_elements(q.request, q.lang, &snapshot, &notes)?;
@@ -157,7 +157,16 @@ pub fn find(
     let answer = match answer {
         Some(a) => a,
         None => {
-            let png = screen::read_picture(&mut window, config.screenshot_max_side, q.blocked)?;
+            // `blocked` notes what was looked at, but only of the window pictured; the windows
+            // around it are judged by it too, unless a predicate without effects is given.
+            let by_blocked = |w: &uia::ForegroundWindow| (q.blocked)(w).is_some();
+            let rules = screen::Pictures {
+                hidden: q.hidden.unwrap_or(&by_blocked),
+                terminals: config.capture_terminals,
+                say: strings::for_language(q.lang),
+            };
+            let side = config.screenshot_max_side;
+            let png = screen::read_picture(&mut window, side, q.blocked, &rules)?;
             let title = &window.title;
             let a = brain.point_with_screenshot(q.request, q.lang, title, &png, &notes)?;
             info!(
@@ -184,13 +193,13 @@ pub fn find(
         }
         Target::Nothing => (None, "nothing on screen".into(), None),
     };
-    Ok(Some(Found {
+    Ok(Found {
         answer,
         mark,
         place,
         element,
         from_memory: false,
-    }))
+    })
 }
 
 fn describe(e: &UiElement) -> String {

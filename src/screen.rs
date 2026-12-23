@@ -3,8 +3,9 @@
 //! "Teach me" and "do it" call these, which go to the accessibility tree (`uia`, `act`) and to
 //! `capture`.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
+use crate::strings::Strings;
 use crate::uia::{self, ForegroundWindow, UiElement, UiSnapshot};
 use crate::{act, capture};
 
@@ -23,6 +24,8 @@ trait Source {
     fn current(&self, window: &ForegroundWindow) -> Option<ForegroundWindow>;
     fn snapshot(&self, window: &ForegroundWindow, max: usize) -> Result<UiSnapshot>;
     fn picture(&self, window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>>;
+    /// Every window that shows on screen.
+    fn shown(&self) -> Result<Vec<ForegroundWindow>>;
 }
 
 struct Desktop;
@@ -36,6 +39,12 @@ impl Source for Desktop {
     }
     fn picture(&self, window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>> {
         picture(window, max_side)
+    }
+    fn shown(&self) -> Result<Vec<ForegroundWindow>> {
+        Ok(uia::shown_windows()?
+            .into_iter()
+            .map(|s| s.window)
+            .collect())
     }
 }
 
@@ -77,13 +86,25 @@ fn read_from(
     }
 }
 
+/// What a picture must leave out, besides what may not be read at all.
+pub struct Pictures<'a> {
+    /// Whether a window is one not to be looked at. It only answers: asking it about the windows
+    /// around the one pictured must change nothing.
+    pub hidden: &'a dyn Fn(&ForegroundWindow) -> bool,
+    /// Terminals may be pictured (`capture_terminals`).
+    pub terminals: bool,
+    /// The user's language, for why there is no picture.
+    pub say: &'static Strings,
+}
+
 /// `picture`, unless the window is off limits, checked as `read` does.
 pub fn read_picture(
     window: &mut ForegroundWindow,
     max_side: u32,
     blocked: Blocked,
+    rules: &Pictures,
 ) -> Result<Vec<u8>> {
-    read_picture_from(&Desktop, window, max_side, blocked)
+    read_picture_from(&Desktop, window, max_side, blocked, rules)
 }
 
 fn read_picture_from(
@@ -91,11 +112,39 @@ fn read_picture_from(
     window: &mut ForegroundWindow,
     max_side: u32,
     blocked: Blocked,
+    rules: &Pictures,
 ) -> Result<Vec<u8>> {
+    let allowed = |window: &ForegroundWindow| {
+        if !rules.terminals && window.is_terminal() {
+            bail!("{}", rules.say.no_picture_terminal);
+        }
+        nothing_hidden_under(source, window, rules)
+    };
     check_in(source, window, blocked)?;
+    allowed(window)?;
     let png = source.picture(window, max_side)?;
     check_in(source, window, blocked)?;
+    allowed(window)?;
     Ok(png)
+}
+
+/// A window's picture starts as what was on screen under it, and keeps that where the app has
+/// not painted (see `docs/LINUX.md`): none is taken while a window that must not be looked at
+/// or pictured shares its place. The window's text can still be read.
+fn nothing_hidden_under(
+    source: &dyn Source,
+    window: &ForegroundWindow,
+    rules: &Pictures,
+) -> Result<()> {
+    let under = source.shown()?.into_iter().any(|other| {
+        other.hwnd != window.hwnd
+            && other.rect.intersects(&window.rect)
+            && ((!rules.terminals && other.is_terminal()) || (rules.hidden)(&other))
+    });
+    if under {
+        bail!("{}", rules.say.no_picture_hidden);
+    }
+    Ok(())
 }
 
 /// Reads the window's title and place again; an error when it is off limits by now.
@@ -220,6 +269,8 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::brain::Language;
+    use crate::strings;
     use crate::uia::Rect;
 
     /// A window that no screen shows, whose title the test changes.
@@ -245,6 +296,109 @@ mod tests {
         fn picture(&self, _: &ForegroundWindow, _: u32) -> Result<Vec<u8>> {
             Ok(vec![1])
         }
+        fn shown(&self) -> Result<Vec<ForegroundWindow>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The window asked about, and another at `left`.
+    struct Two(i32);
+
+    fn at(hwnd: isize, title: &str, left: i32) -> ForegroundWindow {
+        ForegroundWindow {
+            hwnd,
+            title: title.into(),
+            process: "app".into(),
+            app: "app".into(),
+            rect: Rect {
+                left,
+                top: 0,
+                right: left + 100,
+                bottom: 100,
+            },
+            aliases: Vec::new(),
+        }
+    }
+
+    impl Source for Two {
+        fn current(&self, _: &ForegroundWindow) -> Option<ForegroundWindow> {
+            None
+        }
+        fn snapshot(&self, _: &ForegroundWindow, _: usize) -> Result<UiSnapshot> {
+            unreachable!()
+        }
+        fn picture(&self, _: &ForegroundWindow, _: u32) -> Result<Vec<u8>> {
+            Ok(vec![1])
+        }
+        fn shown(&self) -> Result<Vec<ForegroundWindow>> {
+            Ok(vec![at(1, "Notes", 0), at(2, "Secret", self.0)])
+        }
+    }
+
+    #[test]
+    fn no_picture_is_taken_over_a_blocked_window() {
+        let seen = std::cell::Cell::new(0);
+        // Asked only about the window itself: what it notes is what was looked at.
+        let blocked = |w: &ForegroundWindow| {
+            assert_eq!(w.title, "Notes");
+            seen.set(seen.get() + 1);
+            None
+        };
+        let hidden = |w: &ForegroundWindow| w.title == "Secret";
+        let picture = |left| {
+            let mut window = at(1, "Notes", 0);
+            read_picture_from(
+                &Two(left),
+                &mut window,
+                800,
+                &blocked,
+                &rules(&hidden, false),
+            )
+        };
+        for (lang, says) in [
+            (Language::Spanish, "sin imagen"),
+            (Language::English, "no picture"),
+        ] {
+            let mut window = at(1, "Notes", 0);
+            let rules = Pictures {
+                say: strings::for_language(lang),
+                ..rules(&hidden, false)
+            };
+            let why = read_picture_from(&Two(50), &mut window, 800, &blocked, &rules).unwrap_err();
+            assert!(why.to_string().contains(says), "{why}");
+        }
+        assert!(picture(50).is_err(), "it shares its place");
+        assert_eq!(picture(100).unwrap(), [1], "beside it");
+        assert!(seen.get() > 0);
+    }
+
+    fn rules(hidden: &dyn Fn(&ForegroundWindow) -> bool, terminals: bool) -> Pictures<'_> {
+        Pictures {
+            hidden,
+            terminals,
+            say: strings::for_language(Language::English),
+        }
+    }
+
+    #[test]
+    fn a_terminal_is_pictured_only_when_the_settings_allow_it() {
+        let nothing = |_: &ForegroundWindow| None;
+        let shown = |_: &ForegroundWindow| false;
+        let take = |process: &str, terminals| {
+            let mut window = at(1, "Notes", 0);
+            window.process = process.into();
+            read_picture_from(
+                &Two(500),
+                &mut window,
+                800,
+                &nothing,
+                &rules(&shown, terminals),
+            )
+        };
+        assert!(take("alacritty", false).is_err());
+        assert!(take("xterm", false).is_err());
+        assert!(take("alacritty", true).is_ok());
+        assert!(take("mousepad", false).is_ok());
     }
 
     #[test]
@@ -268,7 +422,8 @@ mod tests {
         assert_eq!(why(read).as_deref(), Some("blocked"));
         assert_eq!(window.title, "My Bank - Browser");
         let mut window = before;
-        let picture = read_picture_from(&tab, &mut window, 800, &blocked)
+        let hidden = |_: &ForegroundWindow| false;
+        let picture = read_picture_from(&tab, &mut window, 800, &blocked, &rules(&hidden, false))
             .err()
             .unwrap();
         assert_eq!(why(picture).as_deref(), Some("blocked"));

@@ -1,9 +1,9 @@
-//! The microphone, and what Whisper needs from it.
+//! The microphone, and what the transcription needs from it.
 //!
 //! - The microphone is opened when a request starts and closed when it ends: the Windows
 //!   microphone indicator shows exactly when Wayfinder hears you, and never otherwise.
 //! - A small voice-activity detector ends the recording about a second after you stop talking.
-//! - Whisper expects 16 kHz mono; microphones give 44.1 or 48 kHz, often stereo.
+//! - Speech is sent as 16 kHz mono; microphones give 44.1 or 48 kHz, often stereo.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-/// Whisper's sample rate.
+/// The sample rate of what is heard and sent.
 pub const RATE: u32 = 16_000;
 
 /// Records the microphone (or, for tests, plays a WAV file as if it were the microphone) into a

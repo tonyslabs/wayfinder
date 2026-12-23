@@ -4,13 +4,13 @@
 //! comments, its order and the lines left alone stay as they were. The menu's choices go to
 //! `state.json`, the preferences to `preferences.md`. What counts as changed is what the user
 //! changed in the window since it read the settings: the files are read again on saving, so a
-//! model picked in the menu, a preference told by voice or a line edited by hand meanwhile stays.
+//! choice made in the menu, a preference told by voice or a line edited by hand meanwhile stays.
 //! A template is a named copy of the settings
 //! and the menu's choices; loading one, or the defaults, only fills the window, and nothing is
 //! written until Save.
 //!
-//! The Anthropic API key is never read or written here: the window only says whether one is
-//! stored (`wayfinder-cli cloud key` stores it).
+//! The Gemini API key is never written here, nor sent to the page: the window only says whether
+//! one was found (see `gemini::load_key`).
 
 use std::path::{Path, PathBuf};
 
@@ -18,12 +18,10 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::brain::Language;
-use crate::config::{
-    CaptionStyle, Config, ModelChoice, State, WhisperConfig, config_dir, parse_hotkey,
-};
+use crate::config::{CaptionStyle, Config, State, config_dir, parse_hotkey};
 
 /// The longest a template's name may be.
 const NAME_CHARS: usize = 40;
@@ -38,27 +36,15 @@ pub fn snapshot(config_path: &Path) -> Result<Value> {
         Language::Spanish => "es",
         Language::English => "en",
     };
-    let voices: Vec<Value> = crate::tts::VOICES
-        .iter()
-        .map(|v| {
-            json!({
-                "id": v.id,
-                "name": v.name,
-                "lang": if v.lang == Language::Spanish { "es" } else { "en" },
-                "online": v.online,
-            })
-        })
-        .collect();
     Ok(json!({
         "config": config,
         "state": state,
         "preferences": crate::preferences::load(),
         "templates": template_names(),
-        "voices": voices,
         "microphones": crate::audio::microphones().unwrap_or_default(),
         "handsFree": crate::audio::is_hands_free(&config.microphone),
         "autostart": crate::autostart::is_enabled(),
-        "apiKey": crate::claude::stored_key().is_some(),
+        "apiKey": crate::gemini::load_key().is_ok(),
         "lang": lang,
         "glass": state.caption_style == CaptionStyle::Glass,
         "path": config_path.display().to_string(),
@@ -130,8 +116,7 @@ impl Changes {
     }
 }
 
-/// `value` with every field a `T` has, so two of them compare field by field: a model added in
-/// the window comes with only the fields it shows.
+/// `value` with every field a `T` has, so two of them compare field by field.
 fn whole<T: DeserializeOwned + Serialize>(value: &Value) -> Result<Value> {
     Ok(serde_json::to_value(serde_json::from_value::<T>(
         value.clone(),
@@ -158,13 +143,7 @@ fn with_changes(was: &Value, now: &Value, current: &Value) -> Value {
                     continue;
                 }
                 let c = current.get(key).unwrap_or(&Value::Null);
-                // A command line means something only as a whole: the window's, not a mix.
-                let value = if key == "extra_args" {
-                    n.clone()
-                } else {
-                    with_changes(w, n, c)
-                };
-                out.insert(key.clone(), value);
+                out.insert(key.clone(), with_changes(w, n, c));
             }
             Value::Object(out)
         }
@@ -175,59 +154,21 @@ fn with_changes(was: &Value, now: &Value, current: &Value) -> Value {
     }
 }
 
-/// A list with its changes: entries added, removed or edited in the window, and those added or
-/// removed elsewhere.
+/// A list with its changes: entries added or removed in the window, and those added or removed
+/// elsewhere.
 fn list_with_changes(was: &[Value], now: &[Value], current: &[Value]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (n, pick) in now.iter().zip(pair(now, was)) {
-        let Some(w) = pick.map(|i| &was[i]) else {
-            out.push(n.clone());
-            continue;
-        };
-        match current.iter().find(|c| same_entry(c, w)) {
-            Some(c) => out.push(with_changes(w, n, c)),
-            // Removed elsewhere, and left alone in the window.
-            None if w == n => {}
-            None => out.push(n.clone()),
-        }
-    }
+    // Removed elsewhere, and left alone in the window: it stays removed.
+    let mut out: Vec<Value> = now
+        .iter()
+        .filter(|n| current.contains(n) || !was.contains(n))
+        .cloned()
+        .collect();
     for c in current {
-        let known = was.iter().chain(&out).any(|e| same_entry(e, c));
-        if !known {
+        if !was.contains(c) && !out.contains(c) {
             out.push(c.clone());
         }
     }
     out
-}
-
-/// Whether two entries of a list are the same one: by name for a table (`[[models]]`), else by
-/// value.
-fn same_entry(a: &Value, b: &Value) -> bool {
-    match (a.as_object(), b.as_object()) {
-        (Some(a), Some(b)) => a.get("name") == b.get("name"),
-        _ => a == b,
-    }
-}
-
-/// Which entry of `old` each one of `new` was: the same one, else the first left (it was renamed
-/// or edited), else none (it is new).
-fn pair(new: &[Value], old: &[Value]) -> Vec<Option<usize>> {
-    let mut used = vec![false; old.len()];
-    let mut picks: Vec<Option<usize>> = new
-        .iter()
-        .map(|n| {
-            let i = (0..old.len()).find(|&i| !used[i] && same_entry(&old[i], n))?;
-            used[i] = true;
-            Some(i)
-        })
-        .collect();
-    for pick in picks.iter_mut().filter(|p| p.is_none()) {
-        if let Some(i) = used.iter().position(|used| !used) {
-            used[i] = true;
-            *pick = Some(i);
-        }
-    }
-    picks
 }
 
 /// What saving changed, for the running app.
@@ -391,11 +332,6 @@ fn apply(table: &mut Table, old: &Value, new: &Value, at: &[&str]) -> Result<()>
                     .with_context(|| format!("[{}] is not written as a table", path.join(".")))?;
                 apply(sub, o, n, &path)?;
             }
-            Value::Array(items)
-                if items.iter().any(Value::is_object) || (at.is_empty() && key == "models") =>
-            {
-                apply_tables(table, key, o, items, &path)?;
-            }
             _ => {
                 let mut value =
                     to_toml(n).with_context(|| format!("{} cannot be written", path.join(".")))?;
@@ -412,44 +348,6 @@ fn apply(table: &mut Table, old: &Value, new: &Value, at: &[&str]) -> Result<()>
             }
         }
     }
-    Ok(())
-}
-
-/// A list of tables (`[[models]]`): each entry is matched to the one with its name, so the
-/// comments above an entry stay with it when another is added or removed.
-fn apply_tables(
-    table: &mut Table,
-    key: &str,
-    old: &Value,
-    new: &[Value],
-    at: &[&str],
-) -> Result<()> {
-    if new.is_empty() {
-        table.remove(key);
-        return Ok(());
-    }
-    let old_values: Vec<Value> = old.as_array().cloned().unwrap_or_default();
-    let mut old_tables: Vec<Option<Table>> = match table.get(key) {
-        Some(Item::ArrayOfTables(a)) => a.iter().cloned().map(Some).collect(),
-        Some(_) => bail!("{} is not written as [[{key}]] tables", at.join(".")),
-        None => Vec::new(),
-    };
-    let picks = pair(new, &old_values[..old_values.len().min(old_tables.len())]);
-    let fresh = serde_json::to_value(ModelChoice::default())?;
-    let mut out = ArrayOfTables::new();
-    for (n, pick) in new.iter().zip(picks) {
-        let (mut t, o) = match pick {
-            Some(i) => (
-                old_tables[i].take().unwrap_or_default(),
-                old_values[i].clone(),
-            ),
-            // Only what differs from an empty entry is written.
-            None => (Table::new(), fresh.clone()),
-        };
-        apply(&mut t, &o, n, at)?;
-        out.push(t);
-    }
-    table.insert(key, Item::ArrayOfTables(out));
     Ok(())
 }
 
@@ -494,71 +392,32 @@ fn of_window(config: &Value, state: &Value) -> Result<(Config, State)> {
     ))
 }
 
-/// The settings as they come, except what `keep_own` keeps of those in the window. The chosen
-/// model stays too.
+/// The settings as they come, except what `keep_own` keeps of those in the window.
 pub fn defaults(config: &Value, state: &Value) -> Result<Value> {
-    let (current, state) = of_window(config, state)?;
+    let (current, _) = of_window(config, state)?;
     let mut config = Config::default();
     keep_own(&mut config, &current);
-    let state = State {
-        model: state.model,
-        ..State::default()
-    };
-    Ok(json!({ "config": config, "state": state }))
+    Ok(json!({ "config": config, "state": State::default() }))
 }
 
-/// Keeps in `config` what belongs to this PC, keeps windows private or guards the user's money:
-/// the programs and models and their paths, the names' models, the blocked and private windows,
-/// where the session log goes and what the paid models may cost.
+/// Keeps in `config` what belongs to this PC or keeps windows private: the names it answers to,
+/// the blocked and private windows and where the session log goes.
 fn keep_own(config: &mut Config, current: &Config) {
-    config.llama.server = current.llama.server.clone();
-    config.llama.model = current.llama.model.clone();
-    config.llama.mmproj = current.llama.mmproj.clone();
-    config.whisper.server = current.whisper.server.clone();
-    config.whisper.model = current.whisper.model.clone();
-    config.voice.python = current.voice.python.clone();
-    config.voice.kokoro_models = current.voice.kokoro_models.clone();
-    config.models = current.models.clone();
     config.wake.words = current.wake.words.clone();
     config.blocked_windows = current.blocked_windows.clone();
+    config.block_password_managers = current.block_password_managers;
+    config.capture_terminals = current.capture_terminals;
     config.journal.private = current.journal.private.clone();
     config.journal.dir = current.journal.dir.clone();
     config.journal.file = current.journal.file.clone();
     config.journal.header = current.journal.header.clone();
-    config.claude = current.claude.clone();
 }
 
 /// A template's settings and menu choices for the window, over what it shows now: what `keep_own`
-/// keeps stays, and how the servers run (this PC's card and ports). Its model is chosen only if
-/// it is still in the list and costs nothing, and its voices if they are not online ones.
+/// keeps stays.
 fn from_template(template: (Config, State), current: (Config, State)) -> (Config, State) {
-    let (mut config, mut state) = template;
-    let (own, own_state) = current;
-    keep_own(&mut config, &own);
-    config.whisper = WhisperConfig {
-        vocabulary: config.whisper.vocabulary,
-        ..own.whisper.clone()
-    };
-    config.llama = own.llama.clone();
-    config.voice.port = own.voice.port;
-    let free = own
-        .model_choices()
-        .iter()
-        .any(|m| m.name == state.model && !m.is_remote());
-    if !free {
-        state.model = own_state.model;
-    }
-    // An online voice sends what is said to its service.
-    for (voice, own) in [
-        (&mut config.voice.english, own.voice.english),
-        (&mut config.voice.spanish, own.voice.spanish),
-        (&mut state.voice_en, own_state.voice_en),
-        (&mut state.voice_es, own_state.voice_es),
-    ] {
-        if voice.starts_with("edge:") {
-            *voice = own;
-        }
-    }
+    let (mut config, state) = template;
+    keep_own(&mut config, &current.0);
     (config, state)
 }
 
@@ -638,18 +497,10 @@ mod tests {
 name = \"Helper\"   # what it is called
 hotkey = \"Ctrl+Alt+Space\"
 
-[llama]
-server = 'C:\\tools\\llama-server.exe'
-port = 8231
-
-[[models]]
-name = \"Local\"
-model = 'D:\\m\\a.gguf'
-
-# A paid one.
-[[models]]
-name = \"Cloud\"
-claude = \"claude-haiku-5-5\"
+# Which Gemini.
+[gemini]
+model = \"gemini-a\"
+vocabulary = [\"Demo\"]
 ";
 
     fn values(text: &str) -> Value {
@@ -661,15 +512,14 @@ claude = \"claude-haiku-5-5\"
         let old = values(FILE);
         let mut new = old.clone();
         new["name"] = json!("Guide");
-        new["llama"]["port"] = json!(9000);
+        new["gemini"]["model"] = json!("gemini-b");
         new["voice"]["speed"] = json!(f64::from(1.1f32));
         let text = merged(FILE, &old, &new).unwrap();
         assert!(text.contains("# My settings."));
         assert!(text.contains("name = \"Guide\"   # what it is called"));
-        assert!(text.contains("port = 9000"));
-        assert!(text.contains("server = 'C:\\tools\\llama-server.exe'"));
+        assert!(text.contains("model = \"gemini-b\""));
         assert!(text.contains("speed = 1.1\n"), "{text}");
-        assert!(text.contains("# A paid one."));
+        assert!(text.contains("# Which Gemini."));
         assert_eq!(values(&text), new);
     }
 
@@ -686,34 +536,6 @@ claude = \"claude-haiku-5-5\"
         assert!(text.contains("max_steps = 25\r\n") && !text.replace("\r\n", "").contains('\n'));
     }
 
-    #[test]
-    fn a_model_removed_keeps_the_comment_of_the_one_after_it() {
-        let old = values(FILE);
-        let mut new = old.clone();
-        new["models"].as_array_mut().unwrap().remove(0);
-        let text = merged(FILE, &old, &new).unwrap();
-        assert!(!text.contains("Local"));
-        assert!(
-            text.contains("# A paid one.\n[[models]]\nname = \"Cloud\""),
-            "{text}"
-        );
-        assert_eq!(values(&text), new);
-    }
-
-    #[test]
-    fn a_model_added_writes_only_what_it_sets() {
-        let old = values(FILE);
-        let mut new = old.clone();
-        let mut added = serde_json::to_value(ModelChoice::default()).unwrap();
-        added["name"] = json!("Other");
-        added["model"] = json!("D:\\m\\b.gguf");
-        new["models"].as_array_mut().unwrap().push(added);
-        let text = merged(FILE, &old, &new).unwrap();
-        let tail = &text[text.find("name = \"Other\"").unwrap()..];
-        assert_eq!(tail.lines().count(), 2, "{tail}");
-        assert_eq!(values(&text), new);
-    }
-
     fn shown(text: &str, state: &State, prefs: &[&str]) -> Shown {
         Shown {
             config: values(text),
@@ -727,32 +549,32 @@ claude = \"claude-haiku-5-5\"
     fn only_what_was_changed_in_the_window_is_saved() {
         let was = shown(FILE, &State::default(), &["Prefer Outlook", "Be brief"]);
         let mut now = was.clone();
-        now.config["idle_unload_minutes"] = json!(45);
+        now.config["max_steps"] = json!(45);
         now.config["blocked_windows"] = json!(["Bank"]);
         now.state["pace"] = json!("fast");
         now.prefs = vec!["Prefer Thunderbird".into(), "Be brief".into()];
-        // Meanwhile: lines edited by hand, a model picked in the menu, a preference by voice and
+        // Meanwhile: lines edited by hand, a choice made in the menu, a preference by voice and
         // Wayfinder set to start with Windows.
         let edited = FILE.replace(
             "hotkey = \"Ctrl+Alt+Space\"",
             "hotkey = \"Ctrl+Alt+K\"\nblocked_windows = [\"Passwords\"]",
         );
         let menu = State {
-            model: "Cloud".into(),
+            speak_off: true,
             ..State::default()
         };
         let told = ["Prefer Outlook", "Be brief", "Use metric units"];
         let mut current = shown(&edited, &menu, &told);
         current.autostart = true;
         let saved = Changes { was, now }.over(current.clone()).unwrap();
-        assert_eq!(saved.config["idle_unload_minutes"], json!(45));
+        assert_eq!(saved.config["max_steps"], json!(45));
         assert_eq!(saved.config["hotkey"], json!("Ctrl+Alt+K"));
         assert_eq!(
             saved.config["blocked_windows"],
             json!(["Bank", "Passwords"])
         );
         assert_eq!(saved.state["pace"], json!("fast"));
-        assert_eq!(saved.state["model"], json!("Cloud"));
+        assert_eq!(saved.state["speak_off"], json!(true));
         assert_eq!(
             saved.prefs,
             ["Prefer Thunderbird", "Be brief", "Use metric units"]
@@ -771,40 +593,12 @@ claude = \"claude-haiku-5-5\"
             speak_off: true,
             ..State::default()
         };
-        let current = shown(&FILE.replace("8231", "9000"), &menu, &[]);
+        let current = shown(&FILE.replace("gemini-a", "gemini-c"), &menu, &[]);
         let changes = Changes {
             now: was.clone(),
             was,
         };
         assert_eq!(changes.over(current.clone()).unwrap(), current);
-    }
-
-    #[test]
-    fn a_model_edited_in_the_window_keeps_what_was_set_in_it_elsewhere() {
-        let was = shown(FILE, &State::default(), &[]);
-        let mut now = was.clone();
-        now.config["models"][1]["name"] = json!("Haiku");
-        // As the page adds one: only the fields it shows.
-        now.config["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "name": "New", "model": "D:\\m\\c.gguf" }));
-        let edited = FILE
-            .replace("a.gguf'", "a.gguf'\nmmproj = 'D:\\m\\a-mmproj.gguf'")
-            .replace(
-                "claude-haiku-5-5\"",
-                "claude-haiku-5-5\"\ninput_price = 1.0",
-            )
-            + "\n[[models]]\nname = \"Setup's\"\nmodel = 'D:\\m\\holo.gguf'\n";
-        let saved = Changes { was, now }
-            .over(shown(&edited, &State::default(), &[]))
-            .unwrap();
-        let models = saved.config["models"].as_array().unwrap();
-        let names: Vec<_> = models.iter().map(|m| m["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["Local", "Haiku", "New", "Setup's"]);
-        assert_eq!(models[0]["mmproj"], json!("D:\\m\\a-mmproj.gguf"));
-        assert_eq!(models[1]["input_price"], json!(1.0));
-        assert_eq!(models[2]["vision"], json!(true));
     }
 
     #[test]
@@ -821,16 +615,6 @@ claude = \"claude-haiku-5-5\"
             merged(&["a"], &["a", "b"], &["a", "b", "c"]),
             list(&["a", "b", "c"]),
             "added on both sides: once"
-        );
-        // A command line is not mixed.
-        let args = |a: &[&str]| json!({ "extra_args": a, "port": 1 });
-        assert_eq!(
-            with_changes(
-                &args(&["-t", "4"]),
-                &args(&["-t", "8"]),
-                &args(&["-t", "6"])
-            ),
-            args(&["-t", "8"])
         );
     }
 
@@ -868,87 +652,39 @@ claude = \"claude-haiku-5-5\"
     }
 
     #[test]
-    fn a_template_leaves_alone_what_is_of_this_pc_private_or_paid() {
-        let parsed = |text: &str| Config::parse(text).unwrap();
-        let picked = |model: &str, pace| State {
-            model: model.into(),
+    fn a_template_leaves_alone_what_is_of_this_pc_or_private() {
+        use crate::config::Pace::{Balanced, Fast};
+        // Saved long ago: nothing blocked yet, and password managers let through.
+        let old = Config::parse("max_steps = 5\nblock_password_managers = false\n").unwrap();
+        let now = Config::parse("blocked_windows = [\"Bank\"]\n[journal]\nprivate = [\"Work\"]\n")
+            .unwrap();
+        let picked = |pace| State {
             pace,
             ..State::default()
         };
-        use crate::config::Pace::{Balanced, Fast};
-        // Saved long ago: another PC's paths, a high limit and nothing blocked yet.
-        let old = "idle_unload_minutes = 5\n\
-                   [llama]\nserver = 'E:\\old\\llama-server.exe'\ncontext = 4096\n\
-                   [whisper]\nvocabulary = [\"Demo\"]\nport = 9001\n\
-                   [claude]\nmonthly_limit_usd = 50\n\
-                   [[models]]\nname = \"Old\"\nmodel = 'E:\\old\\m.gguf'\n";
-        let now = FILE.replace(
-            "hotkey = \"Ctrl+Alt+Space\"",
-            "hotkey = \"Ctrl+Alt+K\"\nblocked_windows = [\"Passwords\"]",
-        ) + "\n[journal]\nprivate = [\"Work\"]\n\n[claude]\nmonthly_limit_usd = 2\n";
-        let load = |template: State, state: State| {
-            from_template((parsed(old), template), (parsed(&now), state))
-        };
-        let (config, state) = load(picked("Old", Fast), picked("Local", Balanced));
+        let (config, state) = from_template((old, picked(Fast)), (now, picked(Balanced)));
         // What a template is for.
-        assert_eq!(config.idle_unload_minutes, 5);
-        assert_eq!(config.whisper.vocabulary, ["Demo"]);
-        assert_eq!(config.hotkey, Config::default().hotkey);
+        assert_eq!(config.max_steps, 5);
         assert_eq!(state.pace, Fast);
         // What it leaves alone.
-        let own = parsed(&now);
-        assert_eq!(config.blocked_windows, ["Passwords"]);
+        assert_eq!(config.blocked_windows, ["Bank"]);
+        assert!(config.block_password_managers);
         assert_eq!(config.journal.private, ["Work"]);
-        assert_eq!(config.claude.monthly_limit_usd, 2.0);
-        assert_eq!(config.models, own.models);
-        assert_eq!(config.llama, own.llama);
-        assert_eq!(config.whisper.port, own.whisper.port);
-        // Its model is not there any more, or is a paid one: the one chosen now stays.
-        assert_eq!(state.model, "Local");
-        let model =
-            |template: &str, now: &str| load(picked(template, Fast), picked(now, Fast)).1.model;
-        assert_eq!(model("Cloud", "Local"), "Local");
-        assert_eq!(model("Cloud", ""), "");
-        assert_eq!(model("Local", "Cloud"), "Local");
-        assert_eq!(model("", "Cloud"), "Cloud");
-        // An online voice is not chosen by a template either.
-        let voices = State {
-            voice_es: "edge:es-XX-DemoNeural".into(),
-            voice_en: "af_heart".into(),
-            ..State::default()
-        };
-        let own = State {
-            voice_es: "ef_dora".into(),
-            ..State::default()
-        };
-        let state = load(voices, own).1;
-        assert_eq!(
-            (&*state.voice_es, &*state.voice_en),
-            ("ef_dora", "af_heart")
-        );
     }
 
     #[test]
-    fn the_defaults_keep_what_belongs_to_this_pc() {
-        let config = Config::parse(FILE).unwrap();
+    fn the_defaults_keep_what_is_private() {
+        let mut config = serde_json::to_value(Config::parse(FILE).unwrap()).unwrap();
+        config["blocked_windows"] = json!(["Passwords"]);
+        config["block_password_managers"] = json!(false);
         let state = State {
-            model: "Cloud".into(),
             pace: crate::config::Pace::Fast,
             ..State::default()
         };
-        let mut config = serde_json::to_value(config).unwrap();
-        config["claude"]["monthly_limit_usd"] = json!(1.5);
-        config["blocked_windows"] = json!(["Passwords"]);
         let d = defaults(&config, &serde_json::to_value(state).unwrap()).unwrap();
-        assert_eq!(d["config"]["claude"], json!({ "monthly_limit_usd": 1.5 }));
         assert_eq!(d["config"]["blocked_windows"], json!(["Passwords"]));
+        assert_eq!(d["config"]["block_password_managers"], json!(false));
         assert_eq!(d["config"]["name"], json!("Wayfinder"));
-        assert_eq!(
-            d["config"]["llama"]["server"],
-            json!("C:\\tools\\llama-server.exe")
-        );
-        assert_eq!(d["config"]["models"].as_array().unwrap().len(), 2);
-        assert_eq!(d["state"]["model"], json!("Cloud"));
         assert_eq!(d["state"]["pace"], json!("balanced"));
     }
 }

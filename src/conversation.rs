@@ -2,8 +2,8 @@
 //! "¿y la segunda?" after a question about a list, "tradúcelo" after a summary.
 //!
 //! Kept in memory only, for a few minutes after the last exchange, and never written anywhere: a
-//! reply may repeat what was on screen. A Claude model is never told about an exchange in a
-//! private window.
+//! reply may repeat what was on screen. Gemini is never told about an exchange in a private
+//! window.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -65,13 +65,13 @@ impl Conversation {
         }
     }
 
-    /// The exchanges still current, oldest first, as notes for the model. `for_cloud`: the model
-    /// is Claude, which is never told about an exchange in a private window.
-    pub fn notes(&mut self, for_cloud: bool) -> Vec<String> {
+    /// The exchanges still current, oldest first, as notes for the model, which is on another
+    /// computer: it is never told about an exchange in a private window.
+    pub fn notes(&mut self) -> Vec<String> {
         self.expire(Instant::now());
         self.turns
             .iter()
-            .filter(|t| !(for_cloud && t.private))
+            .filter(|t| !t.private)
             .map(|t| {
                 let answered = match t.kind {
                     Kind::Pointed => "you pointed and said",
@@ -91,13 +91,6 @@ impl Conversation {
                 )
             })
             .collect()
-    }
-
-    /// Whether an exchange about a private window is still current: an answer that takes the
-    /// conversation into account may repeat it.
-    pub fn has_private(&mut self) -> bool {
-        self.expire(Instant::now());
-        self.turns.iter().any(|t| t.private)
     }
 
     /// Whether the last exchange was answered in words, a moment ago: "¿y la segunda?" after
@@ -246,22 +239,28 @@ mod tests {
             Kind::Words,
             true,
         );
-        assert_eq!(c.notes(false).len(), 2);
-        let cloud = c.notes(true);
-        assert_eq!(cloud.len(), 1, "the private exchange is not for Claude");
-        assert!(cloud[0].contains("Notepad") && cloud[0].contains("you did it"));
-        assert!(c.notes(false)[1].ends_with("…\"."), "a long reply is cut");
-        assert!(c.last_in_words());
-        assert!(c.has_private());
+        let told = c.notes();
+        assert_eq!(told.len(), 1, "the private exchange is not for Gemini");
+        assert!(told[0].contains("Notepad") && told[0].contains("you did it"));
+        assert!(
+            c.last_in_words(),
+            "a follow-up of a private answer is known here"
+        );
         for i in 0..6 {
-            c.add("App", &format!("q{i}"), "a", Kind::Pointed, false);
+            c.add(
+                "App",
+                &format!("q{i}"),
+                &"x".repeat(400),
+                Kind::Pointed,
+                false,
+            );
         }
-        assert_eq!(c.notes(false).len(), KEEP);
-        assert!(!c.has_private(), "it is not told any more");
+        assert_eq!(c.notes().len(), KEEP);
+        assert!(c.notes()[1].ends_with("…\"."), "a long reply is cut");
         assert!(!c.last_in_words());
         // A request cut short by the name: kept for the next one, which may correct it.
         c.add("Explorer", "abre la carpeta Fotos", "", Kind::Cut, false);
-        let notes = c.notes(true);
+        let notes = c.notes();
         assert!(notes[KEEP - 1].contains("\"abre la carpeta Fotos\", then called you again"));
         assert!(
             !c.last_pointed() && !c.last_in_words(),

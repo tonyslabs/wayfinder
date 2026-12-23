@@ -477,7 +477,7 @@ struct Tap {
 }
 
 /// How much sound from before a name is heard is kept with it. A name is known up to 0.3 s after
-/// its end, when the request may have begun, and Whisper writes a request better with the whole
+/// its end, when the request may have begun, and a request is written down better with the whole
 /// name than with a piece of it.
 const KEPT_BEFORE: Duration = Duration::from_millis(1500);
 
@@ -977,8 +977,8 @@ pub fn strip_name<'a>(text: &'a str, phrases: &[String]) -> &'a str {
     text
 }
 
-/// `strip_name` for a recording known to hold the name, from when it was heard: Whisper may have
-/// written it in another way ("Guayfinder, skip that song"), or a word said before it ("Oye,
+/// `strip_name` for a recording known to hold the name, from when it was heard: it may have been
+/// written in another way ("Guayfinder, skip that song"), or a word said before it ("Oye,
 /// Wayfinder…"). Everything up to the name goes; a text without anything like it is left as it is.
 pub fn strip_called<'a>(text: &'a str, phrases: &[String]) -> &'a str {
     let exact = strip_name(text, phrases);

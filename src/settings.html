@@ -79,9 +79,6 @@ button.link { background: none; border: 0; color: var(--dim); padding: 7px 6px; 
 button.link:hover { color: var(--text); text-decoration: underline; }
 button.danger { color: var(--danger); }
 button.small { padding: 4px 10px; font-size: 12.5px; }
-.bar { height: 6px; border-radius: 3px; background: var(--faint); margin-top: 8px; overflow: hidden; }
-.bar > span { display: block; height: 100%; background: var(--accent); transition: width .2s; }
-.setup-warn { color: var(--accent); }
 label.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(255,255,255,.08); border: 1px solid var(--line); border-radius: 14px; padding: 3px 4px 3px 11px; max-width: 100%; }
@@ -90,11 +87,6 @@ label.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .chip button:hover { color: var(--text); }
 .add { display: flex; gap: 8px; }
 .empty { color: var(--dim); font-style: italic; }
-.card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
-.card .full { grid-column: 1 / 3; }
-.card label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; font-weight: 400; }
-.card .head { grid-column: 1 / 3; display: flex; justify-content: space-between; align-items: center; }
-.cards { display: flex; flex-direction: column; gap: 10px; }
 .pref { display: flex; gap: 8px; }
 .tpl { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--faint); }
 .tpl:first-child { border-top: 0; }
@@ -148,26 +140,18 @@ const T = {
     prefsForget: "Olvidar todas", prefsEmpty: "Aún no hay ninguna.", prefsAdd: "Por ejemplo: prefiero respuestas cortas",
     prefsConfirm: "¿Olvidar todas las preferencias? Se borran al guardar, y queda una copia del archivo.",
     tplName: "Nombre de la plantilla", tplSave: "Guardar como plantilla",
-    tplHelp: "Guarda los ajustes tal como se ven aquí, también los que aún no guardaste. Al cargarla, lo que depende de este PC, protege tu privacidad o limita el gasto se queda como está (lo mismo que con Restaurar predeterminados, y cómo corren los servidores), y nunca elige un modelo de pago ni una voz en línea.",
+    tplHelp: "Guarda los ajustes tal como se ven aquí, también los que aún no guardaste. Al cargarla, lo que depende de este PC o protege tu privacidad se queda como está (lo mismo que con Restaurar predeterminados).",
     tplNone: "No hay plantillas.", tplLoad: "Cargar", tplDelete: "Borrar",
     tplLoaded: "Plantilla «{n}» cargada: revísala y pulsa Guardar.", tplSaved: "Plantilla «{n}» guardada.",
     tplDeleted: "Plantilla «{n}» borrada.", tplConfirm: "¿Borrar la plantilla «{n}»?",
     defaults: "Restaurar predeterminados",
-    defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones, el límite de gasto y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
+    defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los nombres a los que responde, las ventanas bloqueadas y privadas y el registro de sesiones. Nada se escribe hasta que pulses Guardar.",
     defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
-    keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
+    keyStored: "Encontrada.", keyMissing: "No hay ninguna.",
     handsFree: "Es el micrófono de unos audífonos Bluetooth: mientras está abierto, suenan en calidad de llamada. Para música en estéreo, apaga «Escuchar mi nombre mientras suena música».",
-    keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
+    keyHow: "Se pone en",
     notSaved: "No se guardó", colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
     discarded: "Cambios descartados.",
-    setupReading: "Revisando este PC…", setupGpu: "Tarjeta gráfica", setupNoGpu: "No se encontró ninguna: los modelos locales irían lentos.",
-    setupCloud: "El modelo de pantalla local necesita más memoria de la que tiene la tarjeta: un modelo en la nube (Claude o un endpoint, en Modelos) va mejor. Aun así puedes descargarlo.",
-    setupHave: "Ya lo tienes", setupReady: "Listo", setupStart: "Descargar y configurar", setupCancel: "Cancelar",
-    setupHelp: "Cada archivo se comprueba con su SHA-256 antes de usarse. Una descarga cortada sigue donde se quedó. Al terminar, las rutas quedan en config.toml.",
-    setupFailed: "No se completó", setupWritten: "Listo: config.toml ya apunta a lo descargado.",
-    setupCancelled: "Cancelado. Lo descargado se queda: al volver a empezar, sigue donde se quedó.",
-    dl: { "whisper-cpu": "whisper.cpp b5907 (procesador)", "holo-mmproj": "Proyector de visión de Holo3.1-4B" },
-    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", base_url: "Endpoint compatible con OpenAI (en vez de los archivos), hasta /v1", api_model: "Nombre del modelo en el endpoint", vision: "Lee imágenes", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
   },
   en: {
     sub: "Settings", save: "Save", discard: "Discard changes", openConfig: "Open config.toml",
@@ -177,32 +161,23 @@ const T = {
     prefsForget: "Forget all", prefsEmpty: "None yet.", prefsAdd: "For example: I prefer short answers",
     prefsConfirm: "Forget every preference? They are removed when you save, and a copy of the file is kept.",
     tplName: "Template name", tplSave: "Save as template",
-    tplHelp: "Saves the settings as this window shows them, including those not saved yet. Loading it leaves alone what belongs to this PC, keeps you private or limits what you spend (the same as Restore defaults, and how the servers run), and never picks a paid model or an online voice.",
+    tplHelp: "Saves the settings as this window shows them, including those not saved yet. Loading it leaves alone what belongs to this PC or keeps you private (the same as Restore defaults).",
     tplNone: "No templates.", tplLoad: "Load", tplDelete: "Delete",
     tplLoaded: "Template \"{n}\" loaded: check it and press Save.", tplSaved: "Template \"{n}\" saved.",
     tplDeleted: "Template \"{n}\" deleted.", tplConfirm: "Delete the template \"{n}\"?",
     defaults: "Restore defaults",
-    defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log, the spending limit and the chosen model. Nothing is written until you press Save.",
+    defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the names it answers to, the blocked and private windows and the session log. Nothing is written until you press Save.",
     defaultsLoaded: "Defaults loaded: check them and press Save.",
-    keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
+    keyStored: "Found.", keyMissing: "There is none.",
     handsFree: "This is a Bluetooth headset's microphone: while it is open, the headset plays in call quality. For stereo music, turn off \"Listen for my name while music plays\".",
-    keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
+    keyHow: "Put it in",
     notSaved: "Not saved", colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
     discarded: "Changes discarded.",
-    setupReading: "Looking at this PC…", setupGpu: "Graphics card", setupNoGpu: "None was found: local models would be slow.",
-    setupCloud: "The local screen model needs more memory than the card has: a cloud model (Claude or an endpoint, under Models) is the better choice. You can still download it.",
-    setupHave: "You have it", setupReady: "Ready", setupStart: "Download and set up", setupCancel: "Cancel",
-    setupHelp: "Each file is checked against its SHA-256 before it is used. A download cut short goes on where it stopped. At the end, the paths are in config.toml.",
-    setupFailed: "Not finished", setupWritten: "Done: config.toml now points at what was downloaded.",
-    setupCancelled: "Cancelled. What was downloaded stays: start again and it goes on where it stopped.",
-    dl: {},
-    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", base_url: "OpenAI-compatible endpoint (instead of the files), up to /v1", api_model: "The model's name at the endpoint", vision: "Reads pictures", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
   },
 };
 
 // Each part of the window: its fields, as [path, kind, options].
 const SECTIONS = [
-  ["setup", [["setup", "setup"]]],
   ["general", [
     ["config.name", "text"],
     ["state.speech_language", "select", { options: ["", "es", "en"] }],
@@ -210,7 +185,6 @@ const SECTIONS = [
     ["config.do_hotkey", "text", { mono: true }],
     ["autostart", "toggle"],
     ["config.learn", "toggle"],
-    ["config.idle_unload_minutes", "int", { min: 0, max: 1440 }],
     ["config.ui_language", "select", { options: ["", "es", "en"], advanced: true }],
   ]],
   ["voice", [
@@ -219,18 +193,11 @@ const SECTIONS = [
     ["state.wake_media_off", "toggle", { invert: true }],
     ["config.microphone", "mic"],
     ["config.max_listen_seconds", "int", { min: 3, max: 300 }],
-    ["config.whisper.vocabulary", "list"],
+    ["config.gemini.vocabulary", "list"],
     ["speak", "pair", { setting: "config.voice.speak", off: "state.speak_off" }],
-    ["state.voice_es", "voice", { lang: "es" }],
-    ["state.voice_en", "voice", { lang: "en" }],
     ["config.voice.speed", "float", { min: 0.5, max: 2, step: 0.05 }],
-    ["config.voice.engine", "select", { options: ["windows", "kokoro"], advanced: true }],
     ["config.voice.spanish", "text", { advanced: true }],
     ["config.voice.english", "text", { advanced: true }],
-    ["config.voice.python", "text", { mono: true, advanced: true }],
-    ["config.voice.kokoro_models", "text", { mono: true, advanced: true }],
-    ["config.voice.port", "int", { min: 1, max: 65535, advanced: true }],
-    ["config.voice.threads", "int", { min: 1, max: 64, advanced: true }],
   ]],
   ["tasks", [
     ["state.obey_off", "toggle", { invert: true }],
@@ -241,24 +208,10 @@ const SECTIONS = [
     ["config.max_steps", "int", { min: 1, max: 200 }],
   ]],
   ["models", [
-    ["state.model", "model"],
-    ["config.claude.monthly_limit_usd", "float", { min: 0, max: 10000, step: 0.5 }],
     ["apikey", "apikey"],
-    ["config.models", "models"],
+    ["config.gemini.model", "text", { mono: true }],
+    ["config.gemini.transcribe_model", "text", { mono: true }],
     ["config.screenshot_max_side", "int", { min: 256, max: 8192 }],
-    ["local", "heading"],
-    ["config.llama.server", "text", { mono: true }],
-    ["config.llama.model", "text", { mono: true }],
-    ["config.llama.mmproj", "text", { mono: true }],
-    ["config.llama.flash_attention", "select", { options: ["auto", "on", "off"] }],
-    ["config.llama.context", "int", { min: 512, max: 1048576 }],
-    ["config.llama.port", "int", { min: 1, max: 65535 }],
-    ["config.llama.extra_args", "list", { mono: true }],
-    ["whisper", "heading"],
-    ["config.whisper.server", "text", { mono: true }],
-    ["config.whisper.model", "text", { mono: true }],
-    ["config.whisper.port", "int", { min: 1, max: 65535 }],
-    ["config.whisper.extra_args", "list", { mono: true }],
   ]],
   ["look", [
     ["state.caption_style", "select", { options: ["glass", "classic"] }],
@@ -268,6 +221,8 @@ const SECTIONS = [
   ]],
   ["privacy", [
     ["config.blocked_windows", "list"],
+    ["config.block_password_managers", "toggle"],
+    ["config.capture_terminals", "toggle"],
     ["config.journal.private", "list"],
     ["journal", "heading"],
     ["config.journal.dir", "text", { mono: true }],
@@ -284,11 +239,10 @@ const L = {
   "s:general": ["General", "Cómo se llama, cómo lo llamas y cuándo arranca.", "General", "What it is called, how you call it and when it starts."],
   "s:voice": ["Voz y escucha", "Lo que escucha y cómo te responde.", "Voice and listening", "What it hears and how it answers."],
   "s:tasks": ["Tareas", "Cómo hace lo que le pides.", "Tasks", "How it does what you ask."],
-  "s:models": ["Modelos", "Qué modelo lee la pantalla y decide, y dónde están sus programas.", "Models", "Which model reads the screen and decides, and where their programs are."],
+  "s:models": ["Gemini", "El único modelo: lee la pantalla, responde y escribe lo que dices.", "Gemini", "The only model: it reads the screen, answers and writes down what you say."],
   "s:look": ["Apariencia", "El texto bajo la ventana, el anillo y su color.", "Look", "The caption under the window, the ring and its color."],
   "s:privacy": ["Privacidad", "Lo que nunca lee, lo que nunca sale de tu PC y el registro de sesiones.", "Privacy", "What it never reads, what never leaves your PC, and the session log."],
   "s:preferences": ["Preferencias", "Lo que tiene en cuenta en cada pedido. También se añaden diciendo «recuerda que…».", "Preferences", "What it keeps in mind on every request. Saying \"remember that…\" adds one too."],
-  "s:setup": ["Preparar", "Lo que este PC necesita para Wayfinder: los programas y los modelos, descargados de sus autores y comprobados. Lo que ya tienes no se descarga.", "Setup", "What this PC needs for Wayfinder: the programs and the models, downloaded from their makers and checked. What you have is not downloaded again."],
   "s:templates": ["Plantillas", "Guarda tus ajustes con un nombre y vuelve a ellos cuando quieras.", "Templates", "Save your settings under a name and come back to them."],
   "config.name": ["Nombre", "Cómo se presenta.", "Name", "What it calls itself."],
   "state.speech_language": ["Idioma", "El de esta ventana, el menú y los textos, lo que escucha y su voz.", "Language", "Of this window, the menu and captions, what it listens for and its voice."],
@@ -296,55 +250,35 @@ const L = {
   "config.do_hotkey": ["Atajo para «hazlo»", "Lo hace en vez de señalar. Vacío: solo diciendo «hazlo…».", "\"Do it\" hotkey", "It does it instead of pointing. Empty: only by saying \"do it…\"."],
   "autostart": ["Iniciar con Windows", "", "Start with Windows", ""],
   "config.learn": ["Aprender de mis clics y correcciones", "", "Learn from my clicks and corrections", ""],
-  "config.idle_unload_minutes": ["Liberar la memoria tras (minutos)", "Sin pedidos durante este tiempo, apaga los modelos locales. 0: siempre cargados.", "Free the memory after (minutes)", "With no request for this long, the local models stop. 0 keeps them loaded."],
   "config.ui_language": ["Idioma si no eliges uno", "Automático: el de Windows.", "Language when none is chosen", "Automatic: Windows' own."],
   "wake": ["Responder a su nombre", "El micrófono queda abierto, pero solo un modelo pequeño lo oye hasta que dices el nombre.", "Answer to its name", "The microphone stays open, but only a small model hears it until you say the name."],
   "state.wake_media_off": ["Escuchar mi nombre mientras suena música", "Con unos audífonos Bluetooth, el micrófono abierto pone el sonido en calidad de llamada. Apagado, mientras suena música lo suelta (usa el atajo) y vuelve a escuchar cuando para.", "Listen for my name while music plays", "With Bluetooth headphones, an open microphone turns their sound to call quality. When off, it lets the microphone go while music plays (use the hotkey) and listens again when it stops."],
   "config.wake.words": ["Nombres", "«wayfinder» viene incluido; otro necesita su modelo entrenado.", "Names", "\"wayfinder\" is built in; another needs its trained model."],
   "config.microphone": ["Micrófono", "", "Microphone", ""],
   "config.max_listen_seconds": ["Lo más largo que escucha (segundos)", "", "Longest it listens (seconds)", ""],
-  "config.whisper.vocabulary": ["Palabras que debe esperar", "Apps, personas y proyectos, para que Whisper los escriba bien.", "Words to expect", "Apps, people and projects, so Whisper spells them right."],
+  "config.gemini.vocabulary": ["Palabras que debe esperar", "Apps, personas y proyectos, para que se escriban bien.", "Words to expect", "Apps, people and projects, so they are spelled right."],
   "speak": ["Decir las respuestas en voz alta", "", "Say the answers out loud", ""],
-  "state.voice_es": ["Voz en español", "Las voces «en línea» envían el texto de la respuesta a Microsoft.", "Spanish voice", "The \"online\" voices send the reply's text to Microsoft."],
-  "state.voice_en": ["Voz en inglés", "", "English voice", ""],
   "config.voice.speed": ["Velocidad de la voz", "1 es su ritmo normal.", "Voice speed", "1 is its own pace."],
-  "config.voice.engine": ["Motor de voz", "Windows: las voces instaladas. Kokoro: local, por Python.", "Voice engine", "Windows: the installed voices. Kokoro: local, through Python."],
-  "config.voice.spanish": ["Voz de la configuración en español", "Parte del nombre de una voz de Windows, o una voz de Kokoro.", "The settings' Spanish voice", "Part of a Windows voice's name, or a Kokoro voice."],
-  "config.voice.english": ["Voz de la configuración en inglés", "", "The settings' English voice", ""],
-  "config.voice.python": ["Python de Kokoro", "Uno que tenga kokoro-onnx.", "Kokoro's Python", "One that has kokoro-onnx."],
-  "config.voice.kokoro_models": ["Carpeta de los modelos de Kokoro", "", "Kokoro's model folder", ""],
-  "config.voice.port": ["Puerto de Kokoro", "", "Kokoro's port", ""],
-  "config.voice.threads": ["Hilos de CPU de Kokoro", "", "Kokoro's CPU threads", ""],
+  "config.voice.spanish": ["Voz en español", "Parte del nombre de una voz del sistema.", "Spanish voice", "Part of a system voice's name."],
+  "config.voice.english": ["Voz en inglés", "", "English voice", ""],
   "state.obey_off": ["Hacer lo que pido", "Apagado, te enseña cómo hacerlo, salvo que digas «hazlo…».", "Do what I ask", "When off, it shows you how, unless you say \"do it…\"."],
   "state.pace": ["Velocidad de los pasos", "Cuánto tarda el cursor en llegar, cuánto espera y cuánto le da a la ventana.", "Speed of the steps", "How long the cursor takes to get there, how long it waits, and how long the window gets."],
   "state.quick_steps": ["Pensar antes de cada paso", "Más lento, más seguro en tareas largas.", "Think before each step", "Slower, surer on long tasks."],
   "state.finish_unchecked": ["Terminar sin comprobar el resultado", "Ahorra una llamada al modelo al final; una tarea cuyo último paso falló se daría por hecha.", "Finish without checking the result", "Saves one model call at the end; a task whose last step went wrong would be called done."],
   "config.do_thinking": ["Permitir pensar antes de los pasos", "Apagado, la opción «Pensar antes de cada paso» no aparece.", "Allow thinking before steps", "When off, \"Think before each step\" is not offered."],
   "config.max_steps": ["Llamadas al modelo por tarea, como máximo", "", "Most model calls per task", ""],
-  "state.model": ["Modelo", "El que lee la pantalla y decide. Las ventanas privadas siempre las responde uno local.", "Model", "The one that reads the screen and decides. Private windows are always answered by a local one."],
-  "config.claude.monthly_limit_usd": ["Límite de Claude al mes (US$)", "Al llegar a él, deja de preguntarle a Claude hasta el mes siguiente.", "Claude's monthly limit (US$)", "Once reached, Claude is not asked again until next month."],
-  "apikey": ["Clave de Anthropic", "", "Anthropic API key", ""],
-  "config.models": ["Modelos para elegir", "Uno local (el GGUF y su proyector) o uno de Claude.", "Models to choose from", "A local one (the GGUF and its projector) or a Claude one."],
+  "apikey": ["Clave de Gemini", "La variable GEMINI_API_KEY o ~/.config/wayfinder/env (con permisos 0600).", "Gemini API key", "The GEMINI_API_KEY variable or ~/.config/wayfinder/env (mode 0600)."],
+  "config.gemini.model": ["Modelo que responde", "", "Model that answers", ""],
+  "config.gemini.transcribe_model": ["Modelo que escribe la voz", "Vacío: el mismo que responde.", "Model that writes down speech", "Empty: the one that answers."],
   "config.screenshot_max_side": ["Lado más largo de la captura (px)", "Menos píxeles, respuestas más rápidas.", "Longest side of the screenshot (px)", "Fewer pixels, faster answers."],
-  "h:local": ["Modelo local (llama.cpp)", "", "Local model (llama.cpp)", ""],
-  "config.llama.server": ["llama-server", "El servidor de llama.cpp.", "llama-server", "llama.cpp's server."],
-  "config.llama.model": ["Modelo cuando la lista está vacía", "", "Model when the list is empty", ""],
-  "config.llama.mmproj": ["Su proyector de visión", "", "Its vision projector", ""],
-  "config.llama.flash_attention": ["Flash attention", "En una RX 6600 con Vulkan, apagado hace cada paso 1,5 veces más rápido.", "Flash attention", "On an RX 6600 with Vulkan, off makes each step 1.5 times as fast."],
-  "config.llama.context": ["Contexto (tokens)", "", "Context (tokens)", ""],
-  "config.llama.port": ["Puerto", "", "Port", ""],
-  "config.llama.extra_args": ["Argumentos extra", "", "Extra arguments", ""],
-  "h:whisper": ["Reconocimiento de voz (whisper.cpp)", "", "Speech recognition (whisper.cpp)", ""],
-  "config.whisper.server": ["whisper-server", "", "whisper-server", ""],
-  "config.whisper.model": ["Modelo", "", "Model", ""],
-  "config.whisper.port": ["Puerto", "", "Port", ""],
-  "config.whisper.extra_args": ["Argumentos extra", "", "Extra arguments", ""],
   "state.caption_style": ["Estilo", "Esta ventana usa el mismo: se ve al abrirla otra vez.", "Style", "This window uses it too: it shows when it opens again."],
   "state.caption_size": ["Tamaño del texto", "", "Text size", ""],
   "config.accent": ["Color", "El de los anillos, las etiquetas y las respuestas.", "Color", "Of the rings, labels and answers."],
   "config.point_seconds": ["Segundos que queda el anillo", "", "Seconds the ring stays", ""],
+  "config.block_password_managers": ["Bloquear gestores de contraseñas", "Los habituales, además de tu lista.", "Block password managers", "The usual ones, besides your list."],
+  "config.capture_terminals": ["Capturar terminales", "Apagado: nunca salen en una imagen.", "Picture terminals", "Off: they are never in a picture."],
   "config.blocked_windows": ["Ventanas que nunca lee ni toca", "Parte del título o del programa (notepad.exe), sin importar mayúsculas.", "Windows it never reads or touches", "Part of the title or of the program (notepad.exe), in any case."],
-  "config.journal.private": ["Ventanas privadas", "Nunca se envían a Claude, y en el registro salen como «trabajo (detalle omitido)».", "Private windows", "Never sent to Claude, and logged as \"work (details omitted)\"."],
+  "config.journal.private": ["Ventanas privadas", "Nunca se envían a Gemini, y en el registro salen como «trabajo (detalle omitido)».", "Private windows", "Never sent to Gemini, and logged as \"work (details omitted)\"."],
   "h:journal": ["Registro de sesiones", "", "Session log", ""],
   "config.journal.dir": ["Carpeta", "Una carpeta de tu bóveda de Obsidian, por ejemplo. Vacía: sin registro.", "Folder", "A folder of your Obsidian vault, for instance. Empty: no log."],
   "config.journal.file": ["Nombre del archivo", "{yyyy} y {mm} se vuelven el año y el mes.", "File name", "{yyyy} and {mm} become the year and month."],
@@ -356,10 +290,7 @@ const L = {
 const O = {
   lang: { "": ["Automático", "Automatic"], es: ["Español", "Spanish"], en: ["English", "English"] },
   "config.microphone": { "": ["El de Windows", "Windows' default"] },
-  voice: { "": ["La de la configuración", "The settings' one"] },
   "state.pace": { deliberate: ["Pausada", "Deliberate"], balanced: ["Equilibrada", "Balanced"], fast: ["Rápida", "Fast"] },
-  "config.voice.engine": { windows: ["Windows", "Windows"], kokoro: ["Kokoro", "Kokoro"] },
-  "config.llama.flash_attention": { auto: ["Automático", "Automatic"], on: ["Encendido", "On"], off: ["Apagado", "Off"] },
   "state.caption_style": { glass: ["Vidrio", "Glass"], classic: ["Clásico", "Classic"] },
   "state.caption_size": { small: ["Pequeño", "Small"], medium: ["Mediano", "Medium"], large: ["Grande", "Large"], huge: ["Muy grande", "Extra large"] },
 };
@@ -579,27 +510,9 @@ function field(path, kind, opts) {
       if (S.handsFree) r.firstChild.append(el("div", { class: "help warn" }, t.handsFree));
       return r;
     }
-    case "voice": {
-      const voices = S.voices.filter((v) => v.lang === opts.lang);
-      const s = el("select", { onchange: () => set(s.value) },
-        el("option", { value: "" }, choice("voice", "")),
-        voices.map((v) => el("option", { value: v.id }, v.online ? `${v.name} · ${t.online}` : v.name)));
-      s.value = value || "";
-      return row(path, s);
-    }
-    case "model": {
-      const s = el("select", { onchange: () => set(s.value) });
-      modelNames = () => {
-        const names = (cur.config.models || []).map((m) => m.name).filter(Boolean);
-        s.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
-        s.value = answering();
-        return names.length > 0;
-      };
-      return modelNames() ? row(path, s) : null;
-    }
     case "apikey":
       return row(path, el("div", { class: "help", style: "text-align:right" },
-        S.apiKey ? t.keyStored : t.keyMissing, el("br"), t.keyHow + " ", el("code", {}, "wayfinder-cli cloud key")));
+        S.apiKey ? t.keyStored : t.keyMissing, el("br"), t.keyHow + " ", el("code", {}, "~/.config/wayfinder/env")));
     case "color": {
       const text = el("input", { type: "text", class: "mono", placeholder: "#ff3d7f", oninput: () => { set(text.value.trim()); picker.value = accentOf(); } });
       const picker = el("input", { type: "color", oninput: () => { text.value = picker.value; set(picker.value); } });
@@ -610,14 +523,10 @@ function field(path, kind, opts) {
     }
     case "list":
       return row(path, list(value || [], set, opts.mono), true);
-    case "models":
-      return row(path, models(), true);
     case "prefs":
       return prefs();
     case "templates":
       return templates();
-    case "setup":
-      return setupPanel();
   }
   return null;
 }
@@ -644,178 +553,6 @@ function list(items, set, mono) {
     el("div", { class: "add" }, input, el("button", { onclick: add }, t.add)));
 }
 
-// The model that answers, as Wayfinder picks it (State::model_index): the one chosen, the first
-// when none was, or the first that costs nothing when the one chosen is gone.
-function answering() {
-  const all = (cur.config.models || []).filter((m) => m.name);
-  const here = (url) => /^https?:\/\/(localhost|127\.[\d.]+|\[::1\])(:|\/|$)/i.test(url.trim());
-  const free = (m) => !m.claude && (!m.base_url || here(m.base_url));
-  const chosen = cur.state.model;
-  return ((chosen && (all.find((m) => m.name === chosen) || all.find(free))) || all[0] || {}).name;
-}
-// Shows the models' names again in the box to choose one, when it is on the page.
-let modelNames = () => {};
-
-// The models to choose from, one card each.
-function models() {
-  const all = cur.config.models;
-  const box = el("div", { class: "cards" });
-  const draw = () => {
-    box.replaceChildren();
-    all.forEach((m, i) => {
-      const text = (key, wide) => {
-        // The chosen model keeps being it under its new name.
-        let chosen = false;
-        const input = el("input", { type: "text", spellcheck: "false", class: key === "name" ? "" : "mono",
-          onfocus: () => { chosen = key === "name" && Boolean(m.name) && cur.state.model === m.name; },
-          oninput: () => {
-            m[key] = input.value;
-            if (chosen && input.value) cur.state.model = input.value;
-            changed();
-            modelNames();
-          } });
-        input.value = m[key] ?? "";
-        return el("div", { class: wide ? "full" : "" }, el("label", {}, t.m[key]), input);
-      };
-      const price = (key) => {
-        const input = el("input", { type: "number", min: 0, step: 0.01, oninput: () => {
-          const v = parseFloat(input.value);
-          m[key] = Number.isFinite(v) ? v : null;
-          changed();
-        } });
-        input.value = m[key] ?? "";
-        return el("div", {}, el("label", {}, t.m[key]), input);
-      };
-      // Its files, a Claude model or an endpoint: the fields of the other two are hidden.
-      const claude = Boolean(m.claude);
-      const endpoint = !claude && Boolean(m.base_url);
-      const files = !claude && !endpoint;
-      const vision = el("div", {}, el("label", {}, t.m.vision),
-        toggle(m.vision !== false, (on) => { m.vision = on; changed(); }));
-      box.append(el("div", { class: "card" },
-        el("div", { class: "head" }, el("b", {}, m.name || t.unnamed),
-          el("button", { class: "small danger", onclick: () => { all.splice(i, 1); changed(); render(); } }, t.remove)),
-        text("name", true),
-        files ? text("model", true) : null,
-        files ? text("mmproj", true) : null,
-        endpoint ? null : text("claude", true),
-        claude ? null : text("base_url", true),
-        endpoint ? text("api_model") : null,
-        endpoint ? vision : null,
-        files ? null : price("input_price"),
-        files ? null : price("output_price"),
-        files ? el("div", { class: "full" }, el("label", {}, t.m.extra_args),
-          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true)) : null));
-    });
-    box.append(el("div", {}, el("button", { onclick: () => {
-      all.push({ name: "", model: "", mmproj: "", extra_args: [], claude: "", input_price: null, output_price: null });
-      changed();
-      draw();
-    } }, t.modelsAdd)));
-  };
-  draw();
-  return box;
-}
-
-// The first-run setup (see setup.rs): the plan for this PC, a box for each download, and how far
-// the downloads are, asked every half second while they run. The state lives here, outside the
-// page's redraws; `setup.wrap` is the panel on screen.
-const setup = { wrap: null, plan: null, picked: null, job: null, timer: 0 };
-const setupSize = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${b > 0 ? Math.max(1, Math.round(b / 1048576)) : 0} MB`;
-
-function setupPanel() {
-  setup.wrap = el("div", { class: "setup" });
-  setupDraw();
-  if (!setup.plan) setupRead().catch((e) => toast(e.message, true));
-  return setup.wrap;
-}
-
-function setupDraw() {
-  const { wrap, plan, picked, job } = setup;
-  if (!wrap) return;
-  wrap.replaceChildren();
-  if (!plan || !picked) { wrap.append(el("div", { class: "empty" }, t.setupReading)); return; }
-  const running = Boolean(job && job.running);
-  const group = el("div", { class: "group" });
-  const g = plan.gpu;
-  group.append(el("div", { class: "row wide" }, el("div", {},
-    el("label", {}, t.setupGpu),
-    el("div", { class: "help" }, g ? `${g.name} · ${setupSize(g.vram_mb * 1048576)}` : t.setupNoGpu),
-    plan.local_fits ? null : el("div", { class: "help setup-warn" }, t.setupCloud))));
-  for (const item of plan.items) {
-    const d = item.download;
-    const box = el("input", { type: "checkbox", disabled: running, onchange: () => {
-      if (box.checked) picked.add(d.id); else picked.delete(d.id);
-      setupDraw();
-    } });
-    box.checked = picked.has(d.id);
-    const now = running && job.current === d.id;
-    const done = job && job.finished.includes(d.id) && !item.have;
-    const percent = now ? Math.floor(100 * job.done / Math.max(1, job.total)) : 0;
-    group.append(el("div", { class: "row" },
-      el("div", {},
-        el("label", { class: "check" }, box, t.dl[d.id] || d.label),
-        el("div", { class: "help mono" }, item.have ? `${t.setupHave}: ${item.have}` : d.file),
-        now ? el("div", { class: "bar" }, el("span", { style: `width:${percent}%` })) : null),
-      el("div", { class: "ctl" }, done ? t.setupReady : now ? `${percent}% · ${setupSize(job.done)} / ${setupSize(d.size)}` : setupSize(d.size))));
-  }
-  const total = plan.items.filter((i) => picked.has(i.download.id)).reduce((s, i) => s + i.download.size, 0);
-  const action = running
-    ? el("button", { onclick: () => api("setup/cancel", {}).catch((e) => toast(e.message, true)) }, t.setupCancel)
-    : el("button", { class: "primary", disabled: total === 0, onclick: setupStart }, `${t.setupStart} · ${setupSize(total)}`);
-  group.append(el("div", { class: "row wide" }, el("div", { class: "help" }, t.setupHelp), el("div", {}, action)));
-  wrap.append(group);
-  if (job && job.failed) wrap.append(el("p", { class: "help setup-warn" }, `${t.setupFailed}: ${job.failed}`));
-  if (job && job.cancelled) wrap.append(el("p", { class: "help" }, t.setupCancelled));
-  if (job && job.written) wrap.append(el("p", { class: "help" }, t.setupWritten));
-}
-
-// The plan again: at the start, and once the settings point at what was downloaded.
-async function setupRead() {
-  const plan = await api("setup");
-  setup.plan = plan;
-  setup.job = plan.job;
-  if (!setup.picked) setup.picked = new Set(plan.items.filter((i) => i.chosen).map((i) => i.download.id));
-  if (plan.job.running) setupWatch();
-  setupDraw();
-}
-
-function setupWatch() {
-  if (!setup.timer) setup.timer = setInterval(setupPoll, 500);
-}
-
-async function setupPoll() {
-  try {
-    setup.job = await api("setup/progress");
-  } catch (e) {
-    toast(e.message, true);
-    return;
-  }
-  if (!setup.job.running) {
-    clearInterval(setup.timer);
-    setup.timer = 0;
-    if (setup.job.written) {
-      // The paths are in the settings now: the panel asks for the plan again, which shows them
-      // as yours.
-      setup.picked = null;
-      setup.plan = null;
-      await refresh().catch((e) => toast(e.message, true));
-      toast(t.setupWritten);
-      return;
-    }
-  }
-  setupDraw();
-}
-
-async function setupStart() {
-  try {
-    setup.job = await api("setup/start", { ids: [...setup.picked] });
-    setupWatch();
-    setupDraw();
-  } catch (e) { toast(e.message, true); }
-}
-
-// The preferences: each one can be edited or removed, and one added.
 function prefs() {
   const box = el("div", { class: "row wide" });
   const items = cur.prefs;

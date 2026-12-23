@@ -14,7 +14,6 @@ pub mod input;
 pub mod media;
 pub mod overlay;
 pub mod process;
-pub mod secrets;
 pub mod shell;
 #[cfg(test)]
 mod test_server;

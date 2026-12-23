@@ -1,33 +1,28 @@
-//! Asking the model where something is.
+//! Asking the model (Gemini, see `gemini`) where something is.
 //!
 //! Two ways, fastest first:
 //!
-//! 1. **Accessibility list (about 2 s).** The model reads the numbered list of the window's
-//!    elements as text and answers with an element id. No image, so the prompt is short.
-//! 2. **Screenshot (about 6–10 s).** When the window has no useful accessibility tree (a canvas, a
-//!    game, a virtual machine) or nothing in the list fits, the model looks at a screenshot and
-//!    answers with a point in thousandths of the image (0–1000 on each axis), which is the
-//!    coordinate system it was trained on.
+//! 1. **Accessibility list.** The model reads the numbered list of the window's elements as text
+//!    and answers with an element id. No image, so the question is short.
+//! 2. **Screenshot.** When the window has no useful accessibility tree (a canvas, a game) or
+//!    nothing in the list fits, the model looks at a screenshot and answers with a point as
+//!    `[y, x]` in thousandths of the image (0–1000 on each axis), which is the order and the
+//!    coordinates Gemini was trained on.
 //!
-//! Every answer is forced into a JSON schema by llama-server's grammar, so a small model cannot
-//! ramble or produce something that does not parse. Its "thinking" is turned off: it costs seconds
-//! and adds nothing to a one-step pointing question.
+//! Every answer is asked for in a JSON schema. Nothing asked or answered is logged.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
+use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 
 use crate::cancel::unless_cancelled;
-use crate::claude::Claude;
-use crate::endpoint::{self, Endpoint};
-use crate::servers;
+use crate::gemini::{Gemini, Part, Question};
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -68,7 +63,7 @@ const WINDOWS_END: &str = "End of what the windows show.\n";
 pub const TOUR_MARKS: usize = 5;
 
 /// How much of the window's text goes into a question answered in words: enough for an email or
-/// a page of a document, short enough for the local model's context.
+/// a page of a document, short enough for a quick answer.
 const WORDS_TEXT_CHARS: usize = 8000;
 /// The longest a single control's text may be in that question.
 const WORDS_ONE_TEXT_CHARS: usize = 1500;
@@ -103,7 +98,7 @@ impl Language {
         }
     }
 
-    /// The code Whisper takes for it.
+    /// Its two-letter code.
     pub fn code(self) -> &'static str {
         match self {
             Language::Spanish => "es",
@@ -111,9 +106,9 @@ impl Language {
         }
     }
 
-    /// From the language Whisper detected: a code (`es`) or a name (`spanish`). Anything that is
-    /// neither Spanish nor English is `None`.
-    pub fn from_whisper(language: &str) -> Option<Self> {
+    /// From a code (`es`) or a name (`spanish`). Anything that is neither Spanish nor English is
+    /// `None`.
+    pub fn parse(language: &str) -> Option<Self> {
         match language.trim().to_lowercase().as_str() {
             "es" | "spanish" => Some(Language::Spanish),
             "en" | "english" => Some(Language::English),
@@ -123,7 +118,7 @@ impl Language {
 }
 
 /// Guesses whether a typed request is Spanish or English: Spanish punctuation and letters, then
-/// common short words of each language. Spoken requests use Whisper's detected language instead.
+/// common short words of each language.
 pub fn guess_language(text: &str) -> Language {
     if text.chars().any(|c| "¿¡ñÑáéíóúÁÉÍÓÚ".contains(c)) {
         return Language::Spanish;
@@ -210,7 +205,7 @@ pub struct Step {
 }
 
 pub struct Brain {
-    backend: Backend,
+    gemini: Arc<Gemini>,
     system: String,
     do_system: String,
     words_system: String,
@@ -240,7 +235,7 @@ struct TourMark {
     label: String,
 }
 
-/// How much the local model may write: a pointer or a step, an answer in words, or a step thought
+/// How much the model may write: a pointer or a step, an answer in words, or a step thought
 /// through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -250,7 +245,7 @@ enum Room {
     /// The words said on a tour, with its labels.
     Tour,
     /// An answer in words can be asked for word for word: all the text a question takes
-    /// (`WORDS_TEXT_CHARS`) fits, as far as the local model's context allows.
+    /// (`WORDS_TEXT_CHARS`) fits.
     Words,
     Think,
 }
@@ -279,19 +274,6 @@ struct WordsReply {
     reply: String,
 }
 
-/// Who answers: the local model server, Claude through the Anthropic API, or a model behind an
-/// OpenAI-compatible endpoint.
-#[derive(Clone)]
-enum Backend {
-    Local {
-        base_url: String,
-        agent: ureq::Agent,
-    },
-    /// With the flag that says the user cancelled, looked at while it answers.
-    Claude(Arc<Claude>, Arc<AtomicBool>),
-    Endpoint(Arc<Endpoint>),
-}
-
 #[derive(Deserialize)]
 struct ElementReply {
     element: Option<i64>,
@@ -308,25 +290,9 @@ struct PointReply {
 
 impl Brain {
     /// `name` is what the assistant is called (the `name` setting), so it can introduce itself.
-    pub fn new(base_url: String, name: &str) -> Self {
-        let agent = servers::local_agent().build().into();
-        Self::with(Backend::Local { base_url, agent }, name)
-    }
-
-    /// A brain that asks Claude (see `claude`), with the same prompts as the local model, until
-    /// `cancel` is set.
-    pub fn claude(claude: Arc<Claude>, name: &str, cancel: Arc<AtomicBool>) -> Self {
-        Self::with(Backend::Claude(claude, cancel), name)
-    }
-
-    /// A brain that asks a model behind an OpenAI-compatible endpoint (see `endpoint`).
-    pub fn endpoint(endpoint: Arc<Endpoint>, name: &str) -> Self {
-        Self::with(Backend::Endpoint(endpoint), name)
-    }
-
-    fn with(backend: Backend, name: &str) -> Self {
+    pub fn new(gemini: Arc<Gemini>, name: &str) -> Self {
         Self {
-            backend,
+            gemini,
             system: system_prompt(SYSTEM, name),
             do_system: system_prompt(DO_SYSTEM, name),
             words_system: system_prompt(WORDS_SYSTEM, name),
@@ -335,30 +301,10 @@ impl Brain {
         }
     }
 
-    /// Stops waiting for an answer the moment `cancel` is set. Not for Claude, which looks at a
-    /// flag of its own (see `Brain::claude`). The question to a paid endpoint goes on in the
-    /// background, so what it costs is counted all the same.
+    /// Stops waiting for an answer the moment `cancel` is set.
     pub fn stopped_by(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
         self
-    }
-
-    /// Whether it asks Claude rather than the local model.
-    pub fn is_claude(&self) -> bool {
-        matches!(self.backend, Backend::Claude(..))
-    }
-
-    /// Whether the model reads pictures: false for an endpoint with `vision = false`.
-    pub fn reads_pictures(&self) -> bool {
-        match &self.backend {
-            Backend::Endpoint(endpoint) => endpoint.reads_pictures(),
-            _ => true,
-        }
-    }
-
-    /// Whether it asks Wayfinder's own model server (which may still be loading).
-    pub fn runs_here(&self) -> bool {
-        matches!(self.backend, Backend::Local { .. })
     }
 
     /// Way 1: choose from the accessibility list.
@@ -371,7 +317,6 @@ impl Brain {
     ) -> Result<Answer> {
         let started = Instant::now();
         let prompt = element_prompt(request, lang, snapshot, notes);
-        log::debug!("prompt:\n{prompt}");
         let schema = json!({
             "type": "object",
             "properties": {
@@ -381,11 +326,7 @@ impl Brain {
             },
             "required": ["element", "reply", "label"]
         });
-        let content = self.chat(
-            &self.system,
-            vec![json!({ "type": "text", "text": prompt })],
-            schema,
-        )?;
+        let content = self.chat(&self.system, vec![Part::Text(prompt)], schema)?;
         let parsed: ElementReply = answer_in(&content)?;
         let target = match parsed.element {
             Some(id) if id > 0 && snapshot.element(id as usize).is_some() => {
@@ -411,7 +352,6 @@ impl Brain {
         notes: &[String],
     ) -> Result<Answer> {
         let started = Instant::now();
-        let image = base64::engine::general_purpose::STANDARD.encode(png);
         let prompt = screenshot_prompt(request, lang, window_title, notes);
         let schema = json!({
             "type": "object",
@@ -429,15 +369,12 @@ impl Brain {
         });
         let content = self.chat(
             &self.system,
-            vec![
-                json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
-                json!({ "type": "text", "text": prompt }),
-            ],
+            vec![Part::Png(png.to_vec()), Part::Text(prompt)],
             schema,
         )?;
         let parsed: PointReply = answer_in(&content)?;
         let target = match parsed.point.as_deref() {
-            Some([x, y]) => Target::Point {
+            Some([y, x]) => Target::Point {
                 x: (*x).clamp(0, 1000) as u32,
                 y: (*y).clamp(0, 1000) as u32,
             },
@@ -475,7 +412,6 @@ impl Brain {
                 lang.name()
             ));
         }
-        log::debug!("step prompt:\n{prompt}");
         // Written by hand to keep this order (serde_json sorts keys): first what the step is, in
         // words, then the action and the element. The grammar only lets the model write a name
         // that is on the list, so it cannot invent an element. (With numeric ids, Holo wrote
@@ -505,11 +441,10 @@ impl Brain {
         );
         let content = self.chat_raw(
             &self.do_system,
-            vec![json!({ "type": "text", "text": prompt })],
+            vec![Part::Text(prompt)],
             &schema,
             if think { Room::Think } else { Room::Steps },
         )?;
-        log::debug!("model answered: {content}");
         let answer: StepAnswer = answer_in(&content)?;
         let then = planned_after(answer.then, &answer.step.reply, may_finish);
         Ok((answer.step, then))
@@ -530,25 +465,21 @@ impl Brain {
         notes: &[String],
         think: bool,
     ) -> Result<Step> {
-        let image = base64::engine::general_purpose::STANDARD.encode(png);
         let prompt = screenshot_step_prompt(task, lang, window_title, done, others, notes);
-        log::debug!("screenshot step prompt:\n{prompt}");
         // `reply` first, as in `next_step`: what the step is, in words, then the step.
         let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","keys","press","switch","open","done","stop"]},"name":{"type":["string","null"]},"point":{"anyOf":[{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":2,"maxItems":2},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","point","text"]}"#;
         let content = self.chat_raw(
             &self.do_system,
-            vec![
-                json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
-                json!({ "type": "text", "text": prompt }),
-            ],
+            vec![Part::Png(png.to_vec()), Part::Text(prompt)],
             schema,
             if think { Room::Think } else { Room::Steps },
         )?;
-        log::debug!("model answered: {content}");
         let mut step: Step = answer_in(&content)?;
-        if step.action != "click" {
-            step.point = None;
-        }
+        // The model gives `[y, x]`; a step holds `[x, y]`.
+        step.point = step
+            .point
+            .filter(|_| step.action == "click")
+            .map(|[y, x]| [x, y]);
         Ok(step)
     }
 
@@ -565,13 +496,11 @@ impl Brain {
     ) -> Result<Words> {
         let started = Instant::now();
         let prompt = words_prompt(request, lang, snapshot, notes);
-        log::debug!("words prompt: {} characters", prompt.chars().count());
         let mut user = Vec::new();
         if let Some(png) = png {
-            let image = base64::engine::general_purpose::STANDARD.encode(png);
-            user.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }));
+            user.push(Part::Png(png.to_vec()));
         }
-        user.push(json!({ "type": "text", "text": prompt }));
+        user.push(Part::Text(prompt));
         let schema = json!({
             "type": "object",
             "properties": { "reply": { "type": "string" } },
@@ -612,13 +541,11 @@ impl Brain {
                 ),
             );
         }
-        log::debug!("screen prompt: {} characters", prompt.chars().count());
         let mut user = Vec::new();
         for png in pngs {
-            let image = base64::engine::general_purpose::STANDARD.encode(png);
-            user.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }));
+            user.push(Part::Png(png.clone()));
         }
-        user.push(json!({ "type": "text", "text": prompt }));
+        user.push(Part::Text(prompt));
         let schema = json!({
             "type": "object",
             "properties": { "reply": { "type": "string" } },
@@ -675,7 +602,7 @@ impl Brain {
         });
         let content = self.chat_raw(
             &self.tour_system,
-            vec![json!({ "type": "text", "text": prompt })],
+            vec![Part::Text(prompt)],
             &serde_json::to_string(&schema)?,
             Room::Tour,
         )?;
@@ -695,61 +622,28 @@ impl Brain {
         })
     }
 
-    fn chat(&self, system: &str, user: Vec<Value>, schema: Value) -> Result<String> {
+    fn chat(&self, system: &str, user: Vec<Part>, schema: Value) -> Result<String> {
         self.chat_raw(system, user, &serde_json::to_string(&schema)?, Room::Short)
     }
 
     /// `schema` is JSON text, sent as it is so its property order is kept.
-    fn chat_raw(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
-        let Some(cancel) = &self.cancel else {
-            return self.backend.ask(system, user, schema, room);
-        };
-        let backend = self.backend.clone();
+    fn chat_raw(&self, system: &str, user: Vec<Part>, schema: &str, room: Room) -> Result<String> {
+        let gemini = self.gemini.clone();
         let (system, schema) = (system.to_string(), schema.to_string());
-        unless_cancelled(cancel, move || backend.ask(&system, user, &schema, room))
-    }
-}
-
-impl Backend {
-    fn ask(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
-        let think = room == Room::Think;
-        let (base_url, agent) = match self {
-            Backend::Claude(claude, cancel) => {
-                return claude.ask(system, &user, schema, think, room.max_tokens(), cancel);
-            }
-            Backend::Endpoint(endpoint) => {
-                return endpoint.ask(system, &user, schema, room.max_tokens());
-            }
-            Backend::Local { base_url, agent } => (base_url, agent),
+        let ask = move |dropped: &AtomicBool| {
+            gemini.answer(&Question {
+                system: &system,
+                parts: &user,
+                schema: &schema,
+                max_tokens: room.max_tokens(),
+                think: room == Room::Think,
+                cancel: dropped,
+            })
         };
-        const SLOT: &str = "\"__schema__\"";
-        let body = json!({
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ],
-            "temperature": 0,
-            "max_tokens": room.max_tokens(),
-            "chat_template_kwargs": { "enable_thinking": think },
-            "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": "__schema__" } }
-        });
-        let body = serde_json::to_string(&body)?.replacen(SLOT, schema, 1);
-        let mut response = agent
-            .post(format!("{base_url}/v1/chat/completions"))
-            .config()
-            .timeout_global(Some(endpoint::time_for(room.max_tokens())))
-            .build()
-            .header("Content-Type", "application/json")
-            .send(body.as_bytes())
-            .context("asking llama-server")?;
-        let value: Value = response.body_mut().read_json()?;
-        let Some(content) = value["choices"][0]["message"]["content"].as_str() else {
-            bail!(
-                "llama-server returned no answer: {}",
-                endpoint::reason(&value)
-            );
-        };
-        Ok(content.to_string())
+        match &self.cancel {
+            None => ask(&AtomicBool::new(false)),
+            Some(cancel) => unless_cancelled(cancel, ask),
+        }
     }
 }
 
@@ -962,7 +856,7 @@ pub fn screenshot_step_prompt(
     }
     out.push_str(&format!(
         "Choose the next step; you see the window again after it. `action`: \"click\" clicks \
-         the spot `point`, [x, y] in thousandths of the image (0-1000 on each axis) at the \
+         the spot `point`, [y, x] (from the top, then from the left) in thousandths of the image (0-1000 on each axis) at the \
          center of what you click, with \
          `name` saying what is there: its text word for word or, for an icon or a picture, what \
          clicking it does (\"delete\", \"send\", \"save\", \"play\"); a click that deletes, \
@@ -1242,7 +1136,7 @@ fn screenshot_prompt(
 ) -> String {
     format!(
         "This is a screenshot of the window \"{}\".\n{WINDOWS_END}{}User: {request}\n\
-         Point at the one thing the user should use next. {BEHIND_A_MENU_IMAGE} `point` is [x, y] in \
+         Point at the one thing the user should use next. {BEHIND_A_MENU_IMAGE} `point` is [y, x] (from the top, then from the left) in \
          thousandths of the image (0-1000 on each axis), or null if nothing visible can help. \
          Write `reply` and `label` in {}.",
         one_line(window_title),
@@ -1374,6 +1268,27 @@ mod tests {
     }
 
     #[test]
+    fn a_point_on_a_screenshot_comes_as_y_then_x() {
+        let (url, _) = crate::gemini::tests::stub(vec![
+            crate::gemini::tests::says(r#"{"point":[108,812],"reply":"r","label":"l"}"#),
+            crate::gemini::tests::says(
+                r#"{"reply":"r","action":"click","name":"n","point":[108,812],"text":""}"#,
+            ),
+        ]);
+        let gemini = Gemini::to_stub(&url, &Default::default());
+        let brain = Brain::new(Arc::new(gemini), "Wayfinder");
+        let lang = Language::English;
+        let answer = brain
+            .point_with_screenshot("where?", lang, "t", &[1], &[])
+            .unwrap();
+        assert_eq!(answer.target, Target::Point { x: 812, y: 108 });
+        let step = brain
+            .step_from_screenshot("do", lang, "t", &[1], &[], &[], &[], false)
+            .unwrap();
+        assert_eq!(step.point, Some([812, 108]));
+    }
+
+    #[test]
     fn an_error_about_an_answer_does_not_repeat_it() {
         for content in [
             r#"{"reply": "secret", "marks": "secret"}"#,
@@ -1392,17 +1307,12 @@ mod tests {
     }
 
     #[test]
-    fn a_long_reading_has_room_and_ends_where_the_local_model_does() {
-        let asked = Arc::new(std::sync::Mutex::new(String::new()));
-        let keep = asked.clone();
-        let url = crate::stub::serve(move |asked, out| {
-            *keep.lock().unwrap() = asked.body.clone();
-            let answer = json!({ "choices": [{
-                "message": { "content": "{\"reply\":\"Dear Sam, the meeting is on Mon" },
-                "finish_reason": "length"
-            }] });
-            crate::stub::json(out, 200, &answer.to_string());
-        });
+    fn a_long_reading_has_room_and_one_cut_off_is_used() {
+        let answer = json!({ "candidates": [{
+            "content": { "parts": [{ "text": "{\"reply\":\"Dear Sam, the meeting is on Mon" }] },
+            "finishReason": "MAX_TOKENS"
+        }] });
+        let (url, asked) = crate::gemini::tests::stub(vec![(200, answer.to_string())]);
         let window = ForegroundWindow {
             hwnd: 1,
             title: "Mail".into(),
@@ -1424,13 +1334,15 @@ mod tests {
             took_ms: 0,
             elements: Vec::new(),
         };
-        let words = Brain::new(url, "Wayfinder")
+        let gemini = Gemini::to_stub(&url, &Default::default());
+        let words = Brain::new(Arc::new(gemini), "Wayfinder")
             .answer_in_words("Read it", Language::English, &snapshot, None, &[])
             .unwrap();
         assert_eq!(words.reply, "Dear Sam, the meeting is on …");
-        let asked: Value = serde_json::from_str(&asked.lock().unwrap()).unwrap();
+        let asked: Value = serde_json::from_str(&asked.lock().unwrap()[0].1).unwrap();
         // 8,000 characters are two or three thousand tokens.
-        assert!(asked["max_tokens"].as_u64().unwrap() >= 3000);
+        let room = &asked["generationConfig"]["maxOutputTokens"];
+        assert!(room.as_u64().unwrap() >= 3000);
     }
 
     #[test]
@@ -1489,9 +1401,9 @@ mod tests {
             Language::English
         );
         assert_eq!(guess_language("where is the history"), Language::English);
-        assert_eq!(Language::from_whisper("spanish"), Some(Language::Spanish));
-        assert_eq!(Language::from_whisper("es"), Some(Language::Spanish));
-        assert_eq!(Language::from_whisper("french"), None);
+        assert_eq!(Language::parse("spanish"), Some(Language::Spanish));
+        assert_eq!(Language::parse("es"), Some(Language::Spanish));
+        assert_eq!(Language::parse("french"), None);
     }
 
     fn fields(texts: &[&str], unread: &[usize]) -> UiSnapshot {

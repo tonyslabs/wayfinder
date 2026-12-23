@@ -14,6 +14,8 @@ use wayfinder::config;
 const LOG_LIMIT: u64 = 2 * 1024 * 1024;
 
 fn main() {
+    // SAFETY: nothing else runs yet: no thread reads the environment.
+    unsafe { wayfinder::gemini::take_env_key() };
     if std::env::args().nth(1).as_deref() == Some("--quit") {
         if let Err(e) = wayfinder::app::quit_running() {
             eprintln!("Wayfinder: {e:#}");
@@ -34,7 +36,7 @@ fn main() {
     if let Some(file) = log {
         logger.target(env_logger::Target::Pipe(Box::new(file)));
     }
-    logger.init();
+    wayfinder::logged::start(&mut logger);
     std::panic::set_hook(Box::new(|info| {
         log::error!("{}", wayfinder::logged::panic(info))
     }));

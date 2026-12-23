@@ -58,7 +58,6 @@ pub enum Mark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Listening,
-    Loading,
     Thinking,
     Answer,
     Error,
@@ -72,7 +71,6 @@ impl Status {
     fn color(self, accent: [u8; 4]) -> [u8; 4] {
         match self {
             Status::Listening | Status::Error => [255, 77, 77, 255],
-            Status::Loading => [138, 160, 255, 255],
             Status::Thinking => [255, 176, 32, 255],
             Status::Answer => accent,
             Status::Acting => [64, 200, 170, 255],
@@ -80,10 +78,7 @@ impl Status {
         }
     }
     fn animated(self) -> bool {
-        matches!(
-            self,
-            Status::Listening | Status::Loading | Status::Thinking | Status::Acting
-        )
+        matches!(self, Status::Listening | Status::Thinking | Status::Acting)
     }
 }
 
@@ -203,7 +198,7 @@ impl Overlay {
     }
 
     /// Shows the status pill under `anchor` (the window being worked on), or at the bottom of the
-    /// screen. Listening, Loading and Thinking stay until replaced; Answer and Error hide by
+    /// screen. Listening and Thinking stay until replaced; Answer and Error hide by
     /// themselves after a time that grows with the text. Confirm stays as long as Wayfinder
     /// waits for the user, and so does the ring on what they have to click.
     pub fn status(&self, status: Status, text: &str, anchor: Option<Rect>) {

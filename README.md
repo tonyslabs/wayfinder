@@ -2,7 +2,7 @@
 
 Fork de [CrisLottz/wayfinder](https://github.com/CrisLottz/wayfinder), un agente de voz para el escritorio de Windows creado por **Cris Lottz**. Esta versión lo lleva a **Debian con X11 y bspwm** y usa la **API de Gemini** de Google.
 
-> **En desarrollo. Todavía no se puede usar.**
+> **En desarrollo.** Ya señala y responde desde la terminal; todavía no hace clics ni escribe.
 
 ## La idea
 
@@ -22,14 +22,34 @@ Llamarlo por su nombre o con una tecla, pedirle algo en español o inglés y que
 - [x] Compila y pasa los tests en Linux
 - [x] Lectura de ventanas y controles
 - [x] Capturas, anillo en pantalla y atajos
-- [ ] Gemini para el modelo y la voz
+- [x] Gemini como único modelo y para transcribir la voz
 - [ ] Acciones, música, voz hablada y bandeja
 
 El plan detallado está en `docs/LINUX.md`.
 
+## Probarlo
+
+Necesita X11, un compositor (picom), AT-SPI, `libasound2-dev` para compilar y una [key de Gemini](https://aistudio.google.com/apikey).
+
+```sh
+install -d -m 700 ~/.config/wayfinder
+install -m 600 /dev/null ~/.config/wayfinder/env   # y dentro: GEMINI_API_KEY=<key>
+cp config.example.toml ~/.config/wayfinder/config.toml
+cargo run --release --bin wayfinder-cli -- run     # pulsa Ctrl+Alt+Space y pregunta
+```
+
+Más órdenes y límites en `docs/LINUX.md`.
+
 ## Privacidad
 
-Al funcionar, el audio de tus peticiones y lo que haya en pantalla se enviarán a Google.
+Se envían a Google:
+
+- el audio de cada petición hablada;
+- de la ventana por la que preguntas: su título, los nombres y textos de sus controles y, si hace falta, una captura;
+- si preguntas por todo («¿qué tengo abierto?», «toda la pantalla», «mis ventanas»): una captura de cada monitor, el texto de hasta cuatro ventanas y los títulos de hasta ocho más;
+- tus preferencias guardadas, lo aprendido de tus clics y correcciones, y las preguntas y respuestas de los últimos minutos.
+
+Las ventanas bloqueadas, privadas o sin identificar y los visores remotos no se envían (en las capturas de monitor salen en negro); los gestores de contraseñas habituales vienen bloqueados. Las terminales no se capturan salvo que actives `capture_terminals`. En la capa gratuita, Google puede usar lo que envíes para mejorar sus productos.
 
 ## Licencia
 

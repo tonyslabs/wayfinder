@@ -427,7 +427,7 @@ pub fn similarity(a: &str, b: &str) -> f32 {
 
 /// Whether a spoken request is a correction of the previous answer: "no, that's wrong",
 /// "No. Está en el menú Ver", "eso no". A request that merely starts with the word ("no encuentro
-/// el historial") is not: the "no" has to stand alone, as Whisper writes it ("No," / "No.").
+/// el historial") is not: the "no" has to stand alone, as it is written down ("No," / "No.").
 pub fn is_correction(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     let t = t.trim_start_matches(['¡', '¿', '"', '\'', ' ']);
