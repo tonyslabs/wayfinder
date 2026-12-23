@@ -147,6 +147,10 @@ const VALUES_CHARS: usize = 4000;
 /// The least of a text worth showing when it does not fit whole.
 const VALUES_LEAST: usize = 100;
 
+/// A made-up address stops the task until the user allows it.
+const BY_NAME: &str = "To go to a site, write its name in the words of the task (\"Disney Plus\"), \
+never a web address you know or guess: an address the task does not say is not written.";
+
 /// Said at the end of each request, where a small model weighs it most. Without it, a 4B model
 /// answers "nothing fits" when the option lives behind a menu (measured on Windows Calculator:
 /// 3 of 5 questions right without it, 5 of 5 with it). The wording matters: these exact words were
@@ -942,7 +946,7 @@ pub fn step_prompt(
          next step depends on what this one shows. After them you see the window again and say \
          \"done\" only when it shows the result the user asked for. \
          {LOOK_FIRST} {THE_USERS_TO_DECIDE} \
-         {DONE_MEANS_SEEN} {BEHIND_A_MENU_LIST} {NOT_THE_SIMILAR_ONE} Write `reply` first, in {}: for a step, a few words on what you do \
+         {DONE_MEANS_SEEN} {BEHIND_A_MENU_LIST} {NOT_THE_SIMILAR_ONE} {BY_NAME} Write `reply` first, in {}: for a step, a few words on what you do \
          now (for a step that sends a message or a mail, say to whom: it is read back to the user \
          before it goes); for \"done\" or \"stop\", the result or the reason.",
         lang.name()

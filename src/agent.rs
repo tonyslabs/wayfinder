@@ -75,6 +75,11 @@ const SAME_UNSEEN_LIMIT: usize = 12;
 /// Steps in a row that could not be used (a name not in the list, a control gone) before the
 /// task stops.
 const MISS_LIMIT: usize = 2;
+// Said for the rest of the task, so it names no "last step".
+const NO_MADE_UP_ADDRESS: &str = "One step that wrote an address the user did not say was not \
+done. Do not make up web addresses: to go to a site, write its name as the request says it into \
+the address bar, then choose it among the results. An address or file name the task really needs \
+may be written: the user is asked about it.";
 /// How long a window that was still changing gets before it is read again.
 const GONE_SETTLE: Duration = Duration::from_millis(500);
 /// How long an app that was opened has to show its window.
@@ -321,6 +326,8 @@ fn steps_until_the_end(
     let mut waits = 0;
     // Steps in a row that could not be used (a name not in the list, a control gone).
     let mut misses = 0;
+    // The model was told once not to write an address of its own.
+    let mut reworded = false;
     // What the window showed when the last step was done, until it is read again, and how many
     // steps in a row left it as it was.
     let mut shown_before: Option<View> = None;
@@ -792,6 +799,15 @@ fn steps_until_the_end(
         });
         if address == Some(Address::Forbidden) {
             return Ok(Ending::Stopped(say.bad_address.into()));
+        }
+        // A web address the model made up: once a task, it is asked for the name instead. Written
+        // again, it waits for the user as before.
+        if !task.teach && !reworded && address.is_some() {
+            reworded = true;
+            info!("an address the request does not hold: asking for another way, without it");
+            notes.push(NO_MADE_UP_ADDRESS.into());
+            queue.clear();
+            continue;
         }
         if keys_for_a_password(&planned, steps) {
             return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
