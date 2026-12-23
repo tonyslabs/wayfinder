@@ -674,6 +674,10 @@ fn on_hotkey(mode: Mode) {
         Phase::Thinking => listen_again(mode),
         Phase::Doing if is_cancelled() => listen_again(mode),
         // While doing a task, the hotkey pauses it; during a pause it listens, as the name does.
+        // Its own keys took over in the middle of a step: the task stays paused.
+        Phase::Doing if with_app(|app| app.flags.just_taken_over()).unwrap_or(false) => {
+            info!("paused; press the hotkey again to talk");
+        }
         Phase::Doing => {
             let paused = with_app(|app| app.flags.paused.load(Ordering::Relaxed)).unwrap_or(false);
             if paused {

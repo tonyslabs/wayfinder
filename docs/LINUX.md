@@ -118,3 +118,5 @@ Durante una tarea: Esc la cancela; un clic, la rueda, mover el ratón o una tecl
 - La app residente reutiliza un solo `Flags` entre peticiones; `run` usa uno por petición.
 
 Pruebas: `tests/act.rs` monta su propio Xvfb, bspwm, picom y D-Bus (no usa el `DISPLAY` heredado).
+
+Antes de activar la confirmación por voz (5b): no preguntar por un Enter cuyo campo de búsqueda no se pudo leer, y el segundo «sí» (tras Shift o el nombre) debe revalidar campo y foco como el primero.

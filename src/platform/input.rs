@@ -292,6 +292,51 @@ pub fn check_step() -> Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// The window with the X focus that the keys of this step are for.
+    static FOCUS: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Holds the keys this thread sends to where the keyboard is now, until dropped: one that would
+/// go elsewhere is not sent.
+pub fn hold_focus() -> Result<HeldFocus> {
+    let focus = with_sender(|x| Ok(x.conn.get_input_focus()?.reply()?.focus))?;
+    Ok(HeldFocus(FOCUS.replace(Some(focus))))
+}
+
+pub struct HeldFocus(Option<u32>);
+
+impl Drop for HeldFocus {
+    fn drop(&mut self) {
+        FOCUS.set(self.0);
+    }
+}
+
+/// A drag is being made: letting go of the button now would drop what is dragged.
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+/// Marks a drag while it lives: if it is cut short, Escape goes before the button is let go.
+pub fn dragging() -> Dragging {
+    DRAGGING.store(true, Ordering::Relaxed);
+    Dragging
+}
+
+pub struct Dragging;
+
+impl Drop for Dragging {
+    fn drop(&mut self) {
+        DRAGGING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Cancels the drag being made: Escape, and then the button and keys held are let go.
+pub fn abort_drag() {
+    let _ = with_sender(|x| {
+        x.release();
+        x.sync()
+    });
+}
+
 /// Set by SIGTERM and SIGINT.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -535,6 +580,9 @@ impl Xtest {
                     continue;
                 }
                 Input::Key { key, up } => {
+                    if !up {
+                        self.keys_go_where_held()?;
+                    }
                     let code = keysym_of(key)
                         .and_then(|sym| map.code(sym))
                         .ok_or_else(|| anyhow!("the keyboard has no such key"))?;
@@ -569,7 +617,32 @@ impl Xtest {
         Ok(())
     }
 
+    /// Fails when the keyboard is no longer where `hold_focus` found it.
+    fn keys_go_where_held(&self) -> Result<()> {
+        if let Some(held) = FOCUS.get()
+            && self.conn.get_input_focus()?.reply()?.focus != held
+        {
+            bail!("the keyboard went to another window: typing stopped");
+        }
+        Ok(())
+    }
+
     fn release(&mut self) {
+        // What is dragged is given up, not dropped where the pointer happens to be.
+        if !self.held_buttons.is_empty() && DRAGGING.swap(false, Ordering::Relaxed) {
+            let escape = Keymap::read(&self.conn)
+                .ok()
+                .and_then(|map| map.code(XK_ESCAPE));
+            if let Some(code) = escape {
+                let _ = escape_let_go(|| {
+                    self.key(code, false)?;
+                    self.key(code, true)?;
+                    self.sync()
+                });
+                // The app has to hear of it before the button comes up.
+                std::thread::sleep(MAP_SETTLE);
+            }
+        }
         for code in self.held_keys.clone().into_iter().rev() {
             let _ = self.key(code, true);
         }
@@ -611,6 +684,7 @@ impl Xtest {
             self.key(code, false)?;
             self.key(code, true)?;
         }
+        self.keys_go_where_held()?;
         let focus = self.conn.get_input_focus()?.reply()?.focus;
         let result = self.type_on(text, &free, map.per, (before, focus));
         if let Some(code) = caps_key {

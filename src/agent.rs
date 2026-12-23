@@ -615,7 +615,14 @@ fn steps_until_the_end(
             Err(why) => return Ok(Ending::Stopped(why)),
         };
         // Code and files of the computer are never written as an address.
-        let address = typed_text(&planned).and_then(|t| check_address(t, task.request));
+        // With what "add" writes after, so one written in two steps is seen whole.
+        let address = typed_text(&planned).and_then(|text| {
+            check_written(
+                written_after(&planned, &snapshot.values),
+                text,
+                task.request,
+            )
+        });
         if address == Some(Address::Forbidden) {
             return Ok(Ending::Stopped(say.bad_address.into()));
         }
@@ -673,16 +680,33 @@ fn steps_until_the_end(
         let in_text = || focus_is_text(&window, &|w| blocked(w).is_some());
         // Enter runs a search only in the search box just typed into, with the keyboard still
         // in it. Not knowing is a risk.
-        let searched = match &planned {
-            Planned::Press { shortcut, .. } if shortcut.key == VK_RETURN => typed_into
-                .clone()
-                .filter(|f| has_the_keyboard(f, &window, blocked)),
-            _ => None,
-        };
+        // And what Enter would send is read from the field itself, not from what was typed: an
+        // address bar completes on its own, and text can arrive in parts.
         let enter =
             matches!(&planned, Planned::Press { shortcut, .. } if shortcut.key == VK_RETURN);
-        let judged = if enter { &searched } else { &field };
-        let risk = risky(&planned, judged.as_ref(), &in_text).or_else(|| match &planned {
+        let value = enter
+            .then(|| crate::uia::focused_value(&window, &|w| blocked(w).is_some()))
+            .flatten()
+            // More than one line is a document, not a box that goes somewhere.
+            .filter(|v| !v.trim_end().contains('\n'));
+        let goes_to = value
+            .as_deref()
+            .and_then(|v| check_address(v, task.request));
+        if goes_to == Some(Address::Forbidden) {
+            return Ok(Ending::Stopped(say.bad_address.into()));
+        }
+        // Not read, or an address the user did not say: theirs to press.
+        let searched = typed_into
+            .clone()
+            .filter(|_| enter && value.is_some() && goes_to.is_none())
+            .filter(|f| has_the_keyboard(f, &window, blocked))
+            .zip(value.clone());
+        let judged = if enter {
+            searched.as_ref().map(|(f, _)| f)
+        } else {
+            field.as_ref()
+        };
+        let risk = risky(&planned, judged, &in_text).or_else(|| match &planned {
             Planned::Press { shortcut, .. }
                 if used.is_some() || blind_space(shortcut, field.as_ref(), steps) =>
             {
@@ -701,8 +725,7 @@ fn steps_until_the_end(
         // A click chosen from a screenshot is never done on a word: only by the user's click.
         if !task.teach
             && risk.is_some()
-            && send
-            && !matches!(planned, Planned::ClickAt { .. })
+            && may_ask_aloud(send, &planned, goes_to.as_ref())
             && let Some(ask) = task.ask
         {
             let message = last_typed
@@ -821,9 +844,12 @@ fn steps_until_the_end(
                 show(Status::Confirm, &waits, anchor);
                 info!("risky step left to the user: {}", planned.for_log());
             } else {
-                let what = match key {
-                    Some(_) => say.your_turn_key.replace("{key}", &step.text),
-                    None => say.your_turn.to_string(),
+                let what = match (&goes_to, key) {
+                    (Some(Address::Unasked(dest)), Some(_)) => {
+                        say.confirm_enter.replace("{dest}", &short(dest, 80))
+                    }
+                    (_, Some(_)) => say.your_turn_key.replace("{key}", &step.text),
+                    (_, None) => say.your_turn.to_string(),
                 };
                 show(Status::Confirm, &format!("{progress} — {what}"), anchor);
                 info!("risky step left to the user: {}", planned.for_log());
@@ -926,7 +952,8 @@ fn steps_until_the_end(
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
             } else if let Err(e) = input::during_step(began, &stopped, || {
-                carry_out(&planned, &window, blocked, searched.as_ref())
+                let searched = searched.as_ref().map(|(f, v)| (f, v.as_str()));
+                carry_out(&planned, &window, blocked, searched)
             }) {
                 // The user's hands are on it: the task waits for them.
                 if e.is::<input::TookOver>() {
@@ -934,7 +961,7 @@ fn steps_until_the_end(
                         return Ok(Ending::Cancelled);
                     }
                     info!("the user took over in the middle of a step: paused");
-                    flags.paused.store(true, Ordering::Relaxed);
+                    flags.take_over();
                     retry_note = Some(
                         "The user took over while your last step was being done: it may be only \
                          partly done. Look at the window as it is now."
@@ -2386,6 +2413,14 @@ const RISKY_WORDS: &[&str] = &[
     "reserva",
     "revocar",
     "revoca",
+    "block",
+    "unfollow",
+    "donate",
+    "bloquear",
+    "bloquea",
+    "bloquee",
+    "donar",
+    "dona",
     "enviar",
     "envia",
     "envie",
@@ -2461,6 +2496,7 @@ const RISKY_PHRASES: &[&str] = &[
     "estoy de acuerdo",
     "firma aqui",
     "firme aqui",
+    "dejar de seguir",
 ];
 /// Names that are risky only when they say nothing else: "Exit" closes the app, and "Exit full
 /// screen" does not.
@@ -2468,6 +2504,10 @@ const RISKY_ALONE: &[&str] = &["exit", "quit", "salir"];
 /// Words that are risky only next to one another: "Trash" and "Tarea" open something, and "Move
 /// to trash" and "Finalizar tarea" do not.
 const RISKY_TOGETHER: &[(&[&str], &[&str])] = &[
+    (
+        &["cancel", "cancelar", "cancela", "cancele"],
+        &["subscription", "suscripcion", "membership", "membresia"],
+    ),
     (
         &[
             "move", "throw", "put", "mover", "mueve", "tirar", "tira", "echar",
@@ -2590,7 +2630,7 @@ fn carry_out(
     planned: &Planned,
     window: &ForegroundWindow,
     blocked: Blocked,
-    searched: Option<&UiElement>,
+    searched: Option<(&UiElement, &str)>,
 ) -> Result<()> {
     // The window and what is used in it are looked at again, right before using them.
     match planned {
@@ -2622,11 +2662,13 @@ fn carry_out(
         }
         Planned::Press { key, shortcut } => {
             // Looked at once more right before Enter.
-            if let Some(field) = searched
-                && !has_the_keyboard(field, window, blocked)
+            if let Some((field, value)) = searched
+                && !(has_the_keyboard(field, window, blocked)
+                    && crate::uia::focused_value(window, &|w| blocked(w).is_some()).as_deref()
+                        == Some(value))
             {
                 return Err(anyhow::Error::new(act::Refused(
-                    "the keyboard left the search box".into(),
+                    "the search box changed or lost the keyboard".into(),
                 )));
             }
             screen::press(window, key, shortcut, blocked)?;
@@ -2687,47 +2729,173 @@ enum Address {
     Unasked(String),
 }
 
-/// Whether what is about to be written is an address (a URL, a domain, a scheme).
+/// A word of a text as an address is read: without what goes around it.
+fn bare(word: &str) -> String {
+    let word = word.trim_matches(|c: char| ",.;!?(){}<>\"'«»¿¡".contains(c));
+    // The brackets and colons of an IPv6 address are part of it.
+    let word = if word.starts_with('[') || word.starts_with("::") {
+        word.trim_end_matches(':')
+    } else {
+        word.trim_matches([':', '[', ']'])
+    };
+    word.to_lowercase()
+}
+
+/// A text as a browser reads it: `\` is `/`, and the full stops of other scripts are dots.
+fn as_browsed(text: &str) -> String {
+    text.chars()
+        // What is not seen: soft hyphens, zero widths, joiners and marks of direction.
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{ad}'
+                    | '\u{34f}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
+        .map(|c| match c {
+            '\\' => '/',
+            '。' | '．' | '｡' => '.',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether what is about to be written, or about to be sent with Enter, is an address (a URL, a
+/// domain, a scheme).
 fn check_address(text: &str, request: &str) -> Option<Address> {
     const NEVER: &[&str] = &["javascript:", "data:", "file:", "vbscript:"];
-    let trim = |w: &str| {
-        w.trim_matches(|c: char| ",.;:!?()[]{}<>\"'«»¿¡".contains(c))
-            .to_lowercase()
+    let text = as_browsed(text);
+    // A browser drops the tabs and line breaks inside a scheme, and the blanks before it.
+    let joined = text.replace(['\t', '\r', '\n'], "").to_lowercase();
+    let joined = joined.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    // "javascript: …" runs with a blank there; "Data: 23" is only text.
+    let forbidden = |w: &str| {
+        NEVER.iter().any(|s| {
+            w.strip_prefix(s).is_some_and(|rest| {
+                !rest.is_empty() && (*s == "javascript:" || !rest.starts_with(char::is_whitespace))
+            })
+        })
     };
-    // A browser drops the tabs and line breaks inside a scheme.
-    let joined: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect::<String>()
-        .to_lowercase();
-    let forbidden = |w: &str| NEVER.iter().any(|s| w.len() > s.len() && w.starts_with(s));
-    let words = || text.split_whitespace().map(trim);
-    if forbidden(&joined) || words().any(|w| forbidden(&w)) {
+    let words = || text.split_whitespace().map(bare);
+    if forbidden(joined) || words().any(|w| forbidden(&w)) {
         return Some(Address::Forbidden);
     }
-    let asked: HashSet<String> = request.split_whitespace().map(trim).collect();
+    let asked: HashSet<String> = as_browsed(request).split_whitespace().map(bare).collect();
     words()
         .find(|w| is_address(w) && !asked.contains(w))
         .map(Address::Unasked)
 }
 
-/// `https://…`, `www.…`, `mailto:…`, or a host with a domain (also in an e-mail address).
+/// What the text of a step is known to be written right after: only "add" says where it goes.
+/// Typed on the keyboard it may replace a selection (Ctrl+L) or go in the middle, so it is read
+/// alone; the field itself is read before Enter.
+fn written_after<'a>(planned: &Planned, values: &'a [(usize, String)]) -> Option<&'a str> {
+    match planned {
+        Planned::Use {
+            action, element, ..
+        } if action == "add" => values
+            .iter()
+            .find(|(id, _)| *id == element.id)
+            .map(|(_, v)| v.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether a risky step may be asked about by voice: a send, never one chosen from a screenshot,
+/// nor one that goes to an address, which only the user's own key sends.
+fn may_ask_aloud(send: bool, planned: &Planned, goes_to: Option<&Address>) -> bool {
+    send && goes_to.is_none() && !matches!(planned, Planned::ClickAt { .. })
+}
+
+/// `check_address` for `text` written after `before`: what the two make together counts too,
+/// less the addresses that were there.
+fn check_written(before: Option<&str>, text: &str, request: &str) -> Option<Address> {
+    let alone = check_address(text, request);
+    let Some(before) = before.filter(|b| !b.is_empty()) else {
+        return alone;
+    };
+    if alone == Some(Address::Forbidden) {
+        return alone;
+    }
+    let had = format!("{request} {}", as_browsed(before));
+    check_address(&format!("{before}{text}"), &had).or(alone)
+}
+
+/// `https://…`, `www.…`, `mailto:…`, a host with a domain (also in an e-mail address), a host
+/// with a port and a path, or an IP written in numbers.
 fn is_address(word: &str) -> bool {
-    if word.contains("://") || word.starts_with("www.") || word.starts_with("mailto:") {
+    // A browser takes "https:host" as it takes "https://host".
+    let web = ["http:", "https:", "ftp:"]
+        .iter()
+        .any(|s| word.len() > s.len() && word.starts_with(s));
+    if web || word.contains("://") || word.starts_with("www.") || word.starts_with("mailto:") {
         return true;
     }
-    let host = word.split(['/', '?', '#']).next().unwrap_or_default();
+    let end = word.find(['/', '?', '#']).unwrap_or(word.len());
+    let (host, path) = word.split_at(end);
     let host = host.rsplit('@').next().unwrap_or_default();
-    let host = host.split(':').next().unwrap_or_default();
+    // An IPv6 address, its brackets perhaps trimmed off.
+    if host.contains("::")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || ":[]".contains(c))
+    {
+        return true;
+    }
+    let (host, port) = match host.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
+        _ => (host, None),
+    };
+    let host = host.trim_end_matches('.');
     let labels: Vec<&str> = host.split('.').collect();
-    let named = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
-    let numbers = labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok());
-    numbers
-        || (labels.len() >= 2
-            && labels.iter().all(named)
-            && labels
-                .last()
-                .is_some_and(|l| l.chars().count() >= 2 && l.chars().all(char::is_alphabetic)))
+    if is_numeric_host(&labels, port.is_some() || !path.is_empty()) {
+        return true;
+    }
+    let named = |l: &&str| {
+        !l.is_empty()
+            && l.chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    };
+    if host.is_empty() || !labels.iter().all(named) {
+        return false;
+    }
+    let domain = labels.len() >= 2
+        && labels.last().is_some_and(|l| {
+            (l.chars().count() >= 2 && l.chars().all(char::is_alphabetic)) || l.starts_with("xn--")
+        });
+    // A name alone is a host only with a port: "router:8080", "localhost:3000/x".
+    let port = port.is_some_and(|p| p.len() >= 2) && host.chars().any(char::is_alphabetic);
+    domain || port || (host == "localhost" && !path.is_empty())
+}
+
+/// An IP as browsers take it: four parts, or fewer with a port or a path, each decimal, octal or
+/// hexadecimal; or one number as large as an address.
+fn is_numeric_host(labels: &[&str], followed: bool) -> bool {
+    let number = |l: &&str| {
+        if let Some(hex) = l.strip_prefix("0x") {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        // A leading zero is octal to a browser.
+        let octal = l.strip_prefix('0').filter(|rest| !rest.is_empty());
+        octal
+            .and_then(|rest| u32::from_str_radix(rest, 8).ok())
+            .or_else(|| l.parse().ok())
+    };
+    let Some(parts) = labels.iter().map(number).collect::<Option<Vec<u32>>>() else {
+        return false;
+    };
+    let hex = labels.iter().any(|l| l.starts_with("0x"));
+    match parts.len() {
+        1 => parts[0] >= 1 << 24,
+        2 | 3 => followed || hex,
+        4 => parts.iter().all(|&p| p <= 255),
+        _ => false,
+    }
 }
 
 /// A step that pastes: the shortcut, or a Paste control.
@@ -2829,7 +2997,9 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
 /// it to be done, or `None` when the request does not start with them. An empty task means "do
 /// what you just showed me".
 pub fn do_prefix(text: &str) -> Option<String> {
-    let lower = text.trim().to_lowercase();
+    // Cut first: what follows is measured from the end.
+    let text = text.trim();
+    let lower = text.to_lowercase();
     let lower = lower.trim_start_matches(['¡', '¿', '"', '\'']);
     for prefix in [
         "hazlo tú",
@@ -2847,8 +3017,11 @@ pub fn do_prefix(text: &str) -> Option<String> {
             if rest.chars().next().is_some_and(|c| c.is_alphanumeric()) {
                 continue;
             }
-            let start = text.len() - rest.len();
-            let task = text[start..]
+            // Small letters may be longer or shorter than capitals.
+            let start = text.len().saturating_sub(rest.len());
+            let task = text
+                .get(start..)
+                .unwrap_or(rest)
                 .trim_start_matches([',', ':', '.', '!', ';', ' ', '-', '—'])
                 .trim()
                 .to_string();
@@ -3775,6 +3948,140 @@ mod tests {
         ] {
             assert_eq!(check_address(text, "escribe"), None, "{text}");
         }
+    }
+
+    #[test]
+    fn addresses_in_disguise_and_in_parts_are_seen() {
+        for disguised in ["a_b.evil.example/x", "0300.0250.0.1"] {
+            assert!(is_address(disguised), "{disguised}");
+        }
+        let unasked =
+            |text: &str| matches!(check_address(text, "busca"), Some(Address::Unasked(_)));
+        for text in [
+            "https:\\\\evil.example",
+            "evil.example\\login",
+            "evil。example",
+            "evil．example/x",
+            "evil.example./path",
+            "banco.xn--p1ai",
+            "intranet:8080",
+            "localhost:3000/x",
+            "localhost/admin",
+            "127.1/x",
+            "0x7f.0.0.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "2130706433",
+            "[::1]:80",
+        ] {
+            assert!(unasked(text), "{text}");
+        }
+        for text in ["3.14", "12:30", "nota: hola", "std::vec", "1.000,5", "y/o"] {
+            assert_eq!(check_address(text, "busca"), None, "{text}");
+        }
+        let written = |before, text| check_written(Some(before), text, "escribe");
+        assert_eq!(written("javascr", "ipt:alert(1)"), Some(Address::Forbidden));
+        assert_eq!(
+            written("https://evil", ".example/x"),
+            Some(Address::Unasked("https://evil.example/x".into()))
+        );
+        assert!(written("evil", ".example").is_some());
+        // What was there is not asked about again.
+        assert_eq!(written("see docs.example ", "and hello"), None);
+    }
+
+    #[test]
+    fn typing_on_the_keyboard_is_not_joined_to_what_was_there() {
+        let values = [
+            (1, "https://old.example/path".to_string()),
+            (2, "Gracias.".into()),
+        ];
+        let typed = |text: &str| Planned::Keys { text: text.into() };
+        for text in ["gatos", "saludos"] {
+            let before = written_after(&typed(text), &values);
+            assert_eq!(before, None);
+            assert_eq!(check_written(before, text, "busca gatos"), None, "{text}");
+        }
+        let add = Planned::Use {
+            action: "add".into(),
+            element: element(1, "edit", "Address"),
+            text: ".evil".into(),
+        };
+        assert_eq!(
+            written_after(&add, &values),
+            Some("https://old.example/path")
+        );
+    }
+
+    #[test]
+    fn web_schemes_invisible_marks_and_data_in_a_document() {
+        for text in [
+            "http:evil",
+            "https:evil",
+            "HTTPS:\\evil",
+            "ftp:host",
+            "ev\u{ad}il.exa\u{200b}mple",
+        ] {
+            let found = check_address(text, "busca");
+            assert!(matches!(found, Some(Address::Unasked(_))), "{text:?}");
+        }
+        assert_eq!(check_address("usa http: o ftp:", "busca"), None);
+        for text in [
+            "java\u{200b}script:alert(1)",
+            "java\tscript:alert(1)",
+            "  javascript: alert(1)",
+            "da\nta:text/html,x",
+        ] {
+            assert_eq!(
+                check_address(text, "busca"),
+                Some(Address::Forbidden),
+                "{text:?}"
+            );
+        }
+        for text in ["Data: 23\nTotal: 4", "File: informe final"] {
+            assert_eq!(check_address(text, "busca"), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_send_to_an_address_is_not_asked_about_by_voice() {
+        let typed = Planned::Keys { text: "a".into() };
+        let goes = Address::Unasked("evil.example".into());
+        assert!(may_ask_aloud(true, &typed, None));
+        assert!(!may_ask_aloud(true, &typed, Some(&goes)));
+        assert!(!may_ask_aloud(false, &typed, None));
+    }
+
+    #[test]
+    fn capitals_and_blanks_around_hazlo_do_not_cut_the_task() {
+        for text in [
+            "hazlo abre Spotify   ",
+            "  HAZLO: abre Spotify\n",
+            "¡Hazlo abre Spotify  ",
+        ] {
+            assert_eq!(do_prefix(text).as_deref(), Some("abre Spotify"), "{text:?}");
+        }
+        assert_eq!(do_prefix("hazlo   ").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn subscriptions_donations_blocks_and_unfollows_wait() {
+        for name in [
+            "Cancelar suscripción",
+            "Cancelar la suscripción",
+            "Cancel subscription",
+            "Cancel my membership",
+            "Donar",
+            "Donate now",
+            "Bloquear",
+            "Bloquearlo",
+            "Block user",
+            "Dejar de seguir",
+            "Unfollow",
+        ] {
+            assert!(is_risky_name(name), "{name}");
+        }
+        assert!(!is_risky_name("Cancel") && !is_risky_name("Seguir"));
     }
 
     #[test]

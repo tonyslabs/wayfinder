@@ -626,6 +626,17 @@ fn focused_in(
         .flatten()
 }
 
+/// All the text of the control with the keyboard focus; `None` when it cannot be read whole, or
+/// is not to be read (a password, a terminal).
+pub fn focused_value(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<String> {
+    may_look(window, &self::window, blocked)
+        .then(|| a11y::focused_value(window.hwnd).ok())
+        .flatten()
+}
+
 /// What is known of the control with the keyboard focus (see `act::Focus`).
 pub fn focused_field(
     window: &ForegroundWindow,

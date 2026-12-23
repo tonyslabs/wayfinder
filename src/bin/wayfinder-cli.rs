@@ -719,7 +719,10 @@ fn flags_of(current: &Mutex<Arc<Flags>>) -> Arc<Flags> {
 
 /// The hotkey while a task runs: pause, and again to go on.
 fn pause_or_resume(flags: &Flags) {
-    if flags.paused.load(Ordering::Relaxed) {
+    // Its own keys took over in the middle of a step: the task stays paused.
+    if flags.just_taken_over() {
+        info!("paused; press the hotkey again to go on");
+    } else if flags.paused.load(Ordering::Relaxed) {
         info!("going on");
         gate::remember_origin();
         flags.paused.store(false, Ordering::Relaxed);
@@ -730,18 +733,25 @@ fn pause_or_resume(flags: &Flags) {
     }
 }
 
-fn cmd_do(config_path: PathBuf, task: &str, args: &Args) -> Result<()> {
-    let mut assistant = assistant(config_path.clone(), args)?;
-    let flags = flags_of(&with_gate(&mut assistant));
-    // The hotkey resumes a paused task.
-    let keys = Config::load(&config_path)?.hotkey;
+/// The hotkey, held while a typed task runs: it pauses it and goes on. It holds for as long as
+/// what is returned lives.
+fn resume_hotkey(config_path: &std::path::Path, flags: &Arc<Flags>) -> Result<(Hotkeys, String)> {
+    let keys = Config::load(config_path)?.hotkey;
     let (modifiers, key) = config::parse_hotkey(&keys)?;
     gate::set_hotkeys(vec![(modifiers, key)]);
     let heard = flags.clone();
     let hotkeys = Hotkeys::new(Box::new(move |_| pause_or_resume(&heard)))?;
-    if let Err(e) = hotkeys.add(1, modifiers, key) {
-        warn!("{keys} does not resume a paused task: {e:#}");
+    match hotkeys.add(1, modifiers, key) {
+        Ok(()) => info!("{keys} pauses the task and goes on with it"),
+        Err(e) => warn!("{keys} does not resume a paused task: {e:#}"),
     }
+    Ok((hotkeys, keys))
+}
+
+fn cmd_do(config_path: PathBuf, task: &str, args: &Args) -> Result<()> {
+    let mut assistant = assistant(config_path.clone(), args)?;
+    let flags = flags_of(&with_gate(&mut assistant));
+    let (_hotkeys, keys) = resume_hotkey(&config_path, &flags)?;
     let window = target(args)?;
     if !gate::watch_keys(true, on_key) {
         bail!("the keyboard cannot be watched, so Esc would not stop the task: nothing is done");
@@ -753,8 +763,12 @@ fn cmd_do(config_path: PathBuf, task: &str, args: &Args) -> Result<()> {
 }
 
 fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
-    let mut assistant = assistant(config_path, args)?;
+    let mut assistant = assistant(config_path.clone(), args)?;
     let flags = flags_of(&with_gate(&mut assistant));
+    // "hazlo …" is a task like any other.
+    let _hotkeys = wayfinder::agent::do_prefix(request)
+        .map(|_| resume_hotkey(&config_path, &flags))
+        .transpose()?;
     let window = target(args)?;
     let outcome = assistant.answer(request, window, &flags);
     report(outcome, assistant)
@@ -1274,6 +1288,18 @@ mod tests {
         assert!(matches("Fill", &wanted));
         assert!(!matches("Shape fill", &wanted));
         assert!(matches("There’s no history yet. History", &wanted));
+    }
+
+    #[test]
+    fn the_hotkey_keeps_a_pause_the_user_has_just_made() {
+        let flags = Flags::default();
+        flags.take_over();
+        pause_or_resume(&flags);
+        assert!(flags.paused.load(Ordering::Relaxed));
+        let other = Flags::default();
+        other.paused.store(true, Ordering::Relaxed);
+        pause_or_resume(&other);
+        assert!(!other.paused.load(Ordering::Relaxed));
     }
 
     #[test]

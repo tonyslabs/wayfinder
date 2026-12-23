@@ -17,8 +17,8 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -124,7 +124,13 @@ pub struct Flags {
     pub restart: AtomicBool,
     /// The name cut short the request being thought about: the next one may correct it.
     pub cut: AtomicBool,
+    /// "Do it": when the user last took over in the middle of a step.
+    taken_over: Mutex<Option<Instant>>,
 }
+
+/// How long after a takeover paused a task the hotkey leaves it paused: its own keys are what
+/// took over, and pressing it then was not asking to go on.
+const TAKEN_OVER_HOLD: Duration = Duration::from_secs(1);
 
 impl Flags {
     pub fn reset(&self) {
@@ -136,6 +142,23 @@ impl Flags {
         self.holding.store(false, Ordering::Relaxed);
         self.restart.store(false, Ordering::Relaxed);
         self.cut.store(false, Ordering::Relaxed);
+        *self.taken_over.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Pauses the task because the user took over in the middle of a step.
+    pub fn take_over(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+        *self.taken_over.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Whether that happened a moment ago and the task is still paused.
+    pub fn just_taken_over(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+            && self
+                .taken_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < TAKEN_OVER_HOLD)
     }
 
     fn cancelled(&self) -> bool {
@@ -2246,6 +2269,23 @@ fn window_labels(window: &ForegroundWindow) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_takeover_is_remembered_for_a_moment() {
+        let flags = Flags::default();
+        assert!(!flags.just_taken_over());
+        flags.take_over();
+        assert!(flags.paused.load(Ordering::Relaxed) && flags.just_taken_over());
+        // Gone on with since: the hotkey pauses as ever.
+        flags.paused.store(false, Ordering::Relaxed);
+        assert!(!flags.just_taken_over());
+        flags.paused.store(true, Ordering::Relaxed);
+        std::thread::sleep(TAKEN_OVER_HOLD);
+        assert!(!flags.just_taken_over());
+        flags.take_over();
+        flags.reset();
+        assert!(!flags.just_taken_over());
+    }
 
     #[test]
     fn only_hazlo_or_the_do_hotkey_acts() {

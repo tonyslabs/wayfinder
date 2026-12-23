@@ -106,6 +106,8 @@ pub struct Strings {
     pub bad_address: &'static str,
     /// An address the user did not say; {dest} is where it goes.
     pub confirm_address: &'static str,
+    /// Enter would send an address the user did not say; {dest}.
+    pub confirm_enter: &'static str,
     /// A file about to be dragged; {name}.
     pub confirm_drag: &'static str,
     // The journal's digest.
@@ -229,6 +231,7 @@ pub static EN: Strings = Strings {
     no_overlay: "Without the drawings on screen I do nothing: start a compositor such as picom",
     bad_address: "I never write that kind of address",
     confirm_address: "This goes to {dest}, which you did not say. Click the field to allow it",
+    confirm_enter: "Enter goes to {dest}, which you did not say: press it yourself if you want it",
     confirm_drag: "Click {name} to let me drag it",
     requests: "requests",
     request_one: "request",
@@ -349,6 +352,7 @@ pub static ES: Strings = Strings {
     no_overlay: "Sin los dibujos en pantalla no hago nada: arranca un compositor como picom",
     bad_address: "Ese tipo de dirección no la escribo nunca",
     confirm_address: "Esto va a {dest}, que no dijiste. Haz clic en el campo para permitirlo",
+    confirm_enter: "Enter lleva a {dest}, que no dijiste: púlsalo tú si lo quieres",
     confirm_drag: "Haz clic en {name} para que lo arrastre",
     requests: "peticiones",
     request_one: "petición",

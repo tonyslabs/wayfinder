@@ -337,10 +337,14 @@ fn something<Id>(seen: Vec<Seen<Id>>, complete: bool) -> Result<(Vec<Seen<Id>>, 
 
 /// The focused control: a password field if one says it has the focus, else the deepest.
 fn focused_of<Id>(seen: Vec<Seen<Id>>, complete: bool) -> Result<Node> {
+    focused_seen(seen, complete).map(|s| s.node)
+}
+
+fn focused_seen<Id>(seen: Vec<Seen<Id>>, complete: bool) -> Result<Seen<Id>> {
     let focused = seen.into_iter().filter(|s| has(s.states, STATE_FOCUSED));
     let best = focused.max_by_key(|s| (s.node.password == Some(true), s.depth));
     match best {
-        Some(s) if complete || s.node.password == Some(true) => Ok(s.node),
+        Some(s) if complete || s.node.password == Some(true) => Ok(s),
         Some(_) => bail!("the window was not read whole: the focus is not known"),
         None => bail!("no control says it has the keyboard focus"),
     }
@@ -718,6 +722,24 @@ pub fn focused(window: isize) -> Result<Node> {
     }
     let (seen, complete) = read(window, READ_MOST, LOOK_LIMIT, false)?;
     focused_of(seen, complete)
+}
+
+/// All the text of the control with the keyboard focus, `window` being the one in front. Never
+/// of a password field or a terminal, and never a part of a text.
+pub fn focused_value(window: isize) -> Result<String> {
+    if desktop::foreground()?.hwnd != window {
+        bail!("another window has the keyboard");
+    }
+    let (bus, seen, complete) = read_on(window, READ_MOST, LOOK_LIMIT, false)?;
+    let focus = focused_seen(seen, complete)?;
+    if focus.node.password != Some(false) || focus.node.terminal {
+        bail!("its text is not to be read");
+    }
+    let text = bus.text(&focus.id).context("its text cannot be read")?;
+    if text.chars().count() >= TEXT_CHARS as usize || text.contains('\u{fffc}') {
+        bail!("its text cannot be read whole");
+    }
+    Ok(text)
 }
 
 /// The control at a point of the screen, `window` being the one there; without its text.

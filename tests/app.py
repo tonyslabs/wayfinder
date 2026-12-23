@@ -1,6 +1,7 @@
 """A GTK window of the tests' own: it writes what happens in it to the file given."""
 
 import json
+import os
 import sys
 
 import gi
@@ -21,8 +22,10 @@ out = sys.argv[1]
 
 
 def save():
-    with open(out, "w", encoding="utf-8") as file:
+    # Replaced whole, so a test never reads half of it.
+    with open(out + ".new", "w", encoding="utf-8") as file:
         json.dump(state, file)
+    os.replace(out + ".new", out)
 
 
 def put(key, value):

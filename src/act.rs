@@ -271,6 +271,8 @@ pub fn set_text(window: isize, control: &Control, element: &UiElement, text: &st
     let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
     typing_goes_to(window, control)?;
+    // Every key from here, Ctrl+A and line breaks too, goes there or nowhere.
+    let _focus = input::hold_focus()?;
     send(&[key(VK_CONTROL, false), key(Key(0x41), false)])?; // Ctrl+A
     send(&[key(Key(0x41), true), key(VK_CONTROL, true)])?;
     type_lines(text, line_break)?;
@@ -297,7 +299,7 @@ pub fn add_text(window: isize, control: &Control, element: &UiElement, text: &st
         && let Some(now) = control.value()
         // Never put back a text that was cut: the rest would be lost.
         && control.holds_no_more_than(&now)
-        && took(control.set_value(&format!("{now}{text}")))
+        && second_try(|| control.set_value(&format!("{now}{text}")))?
     {
         let _ = control.focus();
         return Ok(Used::SetValue);
@@ -305,9 +307,26 @@ pub fn add_text(window: isize, control: &Control, element: &UiElement, text: &st
     let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
     typing_goes_to(window, control)?;
+    let _focus = input::hold_focus()?;
     press_named(TEXT_END)?;
     type_lines(text, line_break)?;
     Ok(Used::Typed)
+}
+
+/// Another way of doing what the first did not: only while the step may go on.
+fn second_try(ask: impl FnOnce() -> Answer) -> Result<bool> {
+    input::check_step()?;
+    Ok(took(ask()))
+}
+
+/// Whether the click that gives a web field its caret was made. The user taking over is not a
+/// click that failed: nothing else is tried then.
+fn clicked_to_focus(click: Result<()>) -> Result<bool> {
+    match click {
+        Ok(()) => Ok(true),
+        Err(e) if e.is::<input::TookOver>() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Whether a number written with one separator and three digits after it could be read two ways
@@ -396,7 +415,7 @@ fn focus_to_type(window: isize, control: &Control, web: bool) -> Result<()> {
     let rect: Rect = control.rect().unwrap_or_default();
     let clicked = web && !rect.is_empty() && {
         let (x, y) = rect.center();
-        click_at(window, x, y).is_ok()
+        clicked_to_focus(click_at(window, x, y))?
     };
     if !clicked {
         control
@@ -481,6 +500,7 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         up: true,
     };
     let user = input::activity();
+    let cancelled = input::dragging();
     let result = (|| -> Result<()> {
         send(&[Input::Move {
             x: from.0,
@@ -498,6 +518,7 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
             if input::activity() != user {
                 return Err(input::TookOver.into());
             }
+            input::check_step()?;
             send(&[Input::Move { x, y }])?;
             pause(16);
         }
@@ -505,9 +526,10 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         send(&[release])
     })();
     if result.is_err() {
-        // Never leave the button down.
-        let _ = send(&[release]);
+        // Never leave the button down, nor drop what was on its way.
+        input::abort_drag();
     }
+    drop(cancelled);
     if let Some((x, y)) = before {
         pause(60);
         // As input like the rest, so the watch that pauses a task on the user's own input knows
@@ -650,6 +672,7 @@ pub fn type_keys(
         asked()
     });
     may_type_keys(focus, text)?;
+    let _focus = input::hold_focus()?;
     type_text(text)
 }
 
@@ -733,6 +756,28 @@ fn typed(text: &str) -> Vec<Input> {
 
 fn send(inputs: &[Input]) -> Result<()> {
     input::send(inputs)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn a_takeover_stops_the_second_way_of_doing_a_thing() {
+        let mut asked = false;
+        let why = input::during_step(input::activity(), &|| true, || {
+            second_try(|| {
+                asked = true;
+                Answer::Done
+            })
+        })
+        .unwrap_err();
+        assert!(why.is::<input::TookOver>() && !asked);
+        assert!(second_try(|| Answer::Done).unwrap());
+        assert!(clicked_to_focus(Err(input::TookOver.into())).is_err());
+        assert!(!clicked_to_focus(Err(anyhow::anyhow!("covered"))).unwrap());
+        assert!(clicked_to_focus(Ok(())).unwrap());
+    }
 }
 
 #[cfg(test)]

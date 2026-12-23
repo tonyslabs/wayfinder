@@ -293,6 +293,8 @@ fn inside() {
     desktop.fresh();
 
     typing_and_clicking(&mut desktop);
+    the_whole_value_of_the_focused_field_is_read(&mut desktop);
+    empty_name(&mut desktop);
     passwords_are_never_written(&mut desktop);
     what_covers_or_grabs_stops_it(&mut desktop);
     watches_tell_who_sent_what();
@@ -308,6 +310,9 @@ fn inside() {
     one_process_sends_at_a_time();
     a_left_handed_mouse_clicks_as_it_should(&mut desktop);
     a_kill_while_typing_leaves_the_keyboard_as_it_was(&mut desktop);
+    keys_stay_where_the_step_put_them(&mut desktop);
+    a_cancelled_drag_is_given_up_with_escape(&mut desktop);
+    a_typed_hazlo_holds_the_hotkey(&desktop);
     nothing_is_done_without_the_overlay(&desktop);
     apps_are_started_from_their_desktop_files(&desktop);
     the_resident_app_runs_once_and_quits(&desktop);
@@ -981,4 +986,151 @@ fn ci_installs_what_these_tests_run() {
             "ci.yml does not install {package}"
         );
     }
+}
+
+fn the_whole_value_of_the_focused_field_is_read(d: &mut Desktop) {
+    d.fresh();
+    screen::use_element(&d.window, &d.element("Name"), Some("https://evil")).unwrap();
+    screen::add_text(&d.window, &d.element("Name"), ".example/x").unwrap();
+    act::find(d.window.hwnd, &d.element("Name"))
+        .unwrap()
+        .focus()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let value = uia::focused_value(&d.window, &|_| false);
+    assert_eq!(value.as_deref(), Some("https://evil.example/x"));
+    let secret = d.element("Secret");
+    act::find(d.window.hwnd, &secret).unwrap().focus().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(uia::focused_value(&d.window, &|_| false), None);
+}
+
+fn keys_stay_where_the_step_put_them(d: &mut Desktop) {
+    empty_name(d);
+    act::bring_to_front(d.window.hwnd);
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let focus = || conn.get_input_focus().unwrap().reply().unwrap().focus;
+    let held = input::hold_focus().unwrap();
+    let before = focus();
+    // Nowhere: the keyboard is no longer where the step found it.
+    conn.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+        x11rb::NONE,
+        x11rb::CURRENT_TIME,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    assert_ne!(focus(), before);
+    let line_break = [
+        Input::Key {
+            key: 0x0d,
+            up: false,
+        },
+        Input::Key {
+            key: 0x0d,
+            up: true,
+        },
+    ];
+    assert!(input::send(&line_break).is_err());
+    let text = [
+        Input::Unit {
+            unit: u16::from(b'x'),
+            up: false,
+        },
+        Input::Unit {
+            unit: u16::from(b'x'),
+            up: true,
+        },
+    ];
+    assert!(input::send(&text).is_err());
+    drop(held);
+    // Given back by hand: the window manager still counts the window as the one in front.
+    conn.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+        before,
+        x11rb::CURRENT_TIME,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    assert_eq!(d.state("name"), "");
+}
+
+/// Escapes the app saw, and whether the left button is down.
+fn escapes_and_button(d: &Desktop) -> (i64, bool) {
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let mask = conn.query_pointer(root).unwrap().reply().unwrap().mask;
+    let down = u16::from(mask) & u16::from(x11rb::protocol::xproto::KeyButMask::BUTTON1) != 0;
+    (d.state("escapes").as_i64().unwrap(), down)
+}
+
+fn a_cancelled_drag_is_given_up_with_escape(d: &mut Desktop) {
+    empty_name(d);
+    let (x, y) = d.element("Notes").rect.center();
+    let before = escapes_and_button(d).0;
+    let since = Instant::now();
+    let stopped = || since.elapsed() > Duration::from_millis(250);
+    let why = input::during_step(input::activity(), &stopped, || {
+        act::drag(d.window.hwnd, (x, y), (x + 60, y))
+    })
+    .unwrap_err();
+    assert!(why.is::<input::TookOver>(), "{why:#}");
+    wait_for("Escape and the button up", || {
+        escapes_and_button(d) == (before + 1, false)
+    });
+
+    // And when the process is told to end in the middle of one.
+    d.fresh();
+    let at = d.element("Notes").rect.center();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["dragger", "--exact", "--ignored"])
+        .env("WAYFINDER_TEST_AT", format!("{},{}", at.0, at.1))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the button down", || escapes_and_button(d).1);
+    // SAFETY: a signal to a child that has not been waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    wait_for("Escape and the button up", || {
+        escapes_and_button(d) == (before + 2, false)
+    });
+}
+
+/// The child that is killed: it holds a drag.
+#[test]
+#[ignore = "run by a_cancelled_drag_is_given_up_with_escape"]
+fn dragger() {
+    if std::env::var(INSIDE).ok() != std::env::var("DISPLAY").ok() {
+        return;
+    }
+    input::quit_on_signals();
+    let at = std::env::var("WAYFINDER_TEST_AT").unwrap();
+    let (x, y) = at.split_once(',').unwrap();
+    let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
+    let _drag = input::dragging();
+    input::send(&[Input::Button { x, y, up: false }]).unwrap();
+    std::thread::sleep(Duration::from_secs(10));
+}
+
+/// `ask "hazlo …"` takes the hotkey as `do` does. Without the overlay it ends before any call.
+fn a_typed_hazlo_holds_the_hotkey(d: &Desktop) {
+    let config = d.home.join("hazlo.toml");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml"),
+        &config,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wayfinder-cli"))
+        .args(["ask", "hazlo press Count", "--window", "Wayfinder Test"])
+        .args(["--no-overlay", "--config"])
+        .arg(config)
+        .env("GEMINI_API_KEY", "not-a-key")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("pauses the task and goes on"), "{log}");
 }
