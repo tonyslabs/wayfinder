@@ -136,7 +136,7 @@ static CONFIRM_RECT: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
 static CONFIRM_KEY: AtomicU32 = AtomicU32::new(0);
 
 enum Job {
-    Ask(ForegroundWindow, Mode),
+    Ask(Box<ForegroundWindow>, Mode),
     /// The user's physical click after an answer.
     Click(i32, i32),
     Reload,
@@ -584,7 +584,7 @@ fn start_request(mode: Mode) -> bool {
     });
     with_app(|app| {
         app.flags.reset();
-        let _ = app.jobs.send(Job::Ask(window, mode));
+        let _ = app.jobs.send(Job::Ask(Box::new(window), mode));
     });
     on_phase();
     true
@@ -1584,7 +1584,7 @@ fn work(
         };
         match job {
             Job::Ask(window, mode) => {
-                ask(&mut assistant, window, &flags, mode);
+                ask(&mut assistant, *window, &flags, mode);
                 if assistant.awaiting_click() {
                     post(Event::Watch);
                 }

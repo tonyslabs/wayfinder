@@ -526,11 +526,16 @@ fn key(vk: Key, up: bool) -> Input {
 
 /// Types text on the keyboard as a person would, into whatever has the keyboard focus, with the
 /// guards `set_text` has for a field it is given.
-pub fn type_keys(text: &str) -> Result<()> {
-    let focus = crate::uia::focus_is_password().or_else(|| {
+pub fn type_keys(
+    window: &crate::uia::ForegroundWindow,
+    text: &str,
+    blocked: &dyn Fn(&crate::uia::ForegroundWindow) -> bool,
+) -> Result<()> {
+    let asked = || crate::uia::focus_is_password(window, blocked);
+    let focus = asked().or_else(|| {
         // Between one window and the next no focus is named for a moment.
         std::thread::sleep(FOCUS_SETTLE);
-        crate::uia::focus_is_password()
+        asked()
     });
     may_type_keys(focus, text)?;
     type_text(text)

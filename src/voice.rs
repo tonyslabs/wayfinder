@@ -342,9 +342,20 @@ fn local_for(config: &Config, model: &ModelChoice) -> ModelChoice {
 /// Whether a window is in the `private` list of the settings, by its own names or by those of the
 /// windows that own it.
 fn is_listed_private(journal: &Journal, window: &ForegroundWindow) -> bool {
-    is_named(window, &uia::owners(window), &|t, p| {
-        journal.is_private(t, p)
-    })
+    listed_private(journal, window, &uia::owners(window))
+}
+
+/// `is_listed_private` with the owners at hand. A window of the chain that cannot be told whose
+/// it is, or that shows another computer, is private without being in the list.
+fn listed_private(
+    journal: &Journal,
+    window: &ForegroundWindow,
+    owners: &[ForegroundWindow],
+) -> bool {
+    std::iter::once(window)
+        .chain(owners)
+        .any(|w| !w.is_identified() || w.is_remote_viewer())
+        || is_named(window, owners, &|t, p| journal.is_private(t, p))
 }
 
 /// Whether a window is private: it is in that list. This is the one rule for all of it: only a
@@ -359,6 +370,13 @@ fn note_private(journal: &Journal, saw: &Cell<bool>, window: &ForegroundWindow) 
     if is_private(journal, window) {
         saw.set(true);
     }
+}
+
+/// Whether a window is on `blocked_windows`, by its own names or those of its owners.
+pub fn is_blocked(config: &Config, window: &ForegroundWindow) -> bool {
+    is_named(window, &uia::owners(window), &|t, p| {
+        config.is_blocked(t, p)
+    })
 }
 
 /// Why a window must not be looked at now, if it must not: it is on `blocked_windows`, or it is a
@@ -1832,7 +1850,11 @@ impl Assistant {
                 how,
             )
         } else {
-            let Ok((name, kind, control, root)) = screen::element_at(x, y) else {
+            let Ok(window) = uia::window(last.hwnd) else {
+                return;
+            };
+            let off = |w: &ForegroundWindow| self.blocked(w) || self.is_private(w);
+            let Ok((name, kind, control, root)) = screen::element_at(x, y, &window, &off) else {
                 return;
             };
             if root != last.hwnd || name.trim().is_empty() || !control {
@@ -1885,9 +1907,7 @@ impl Assistant {
     /// Whether a window is one of those never read, by its own names or by those of the windows
     /// that own it.
     fn blocked(&self, window: &ForegroundWindow) -> bool {
-        is_named(window, &uia::owners(window), &|t, p| {
-            self.config.is_blocked(t, p)
-        })
+        is_blocked(&self.config, window)
     }
 
     /// The model that answers about a window: the chosen one, except that a Claude model never
@@ -2481,9 +2501,77 @@ mod tests {
         assert!(in_one_breath(&[], 0, 16_000).is_empty());
     }
 
+    #[test]
+    fn unknown_and_remote_windows_are_private_without_being_listed() {
+        let journal = Journal::new(Default::default());
+        let plain = window("Notes", "mousepad");
+        assert!(!listed_private(&journal, &plain, &[]));
+        assert!(listed_private(&journal, &window("Notes", ""), &[]));
+        assert!(listed_private(&journal, &plain, &[window("", "")]));
+        for viewer in [
+            "remmina",
+            "virt-viewer",
+            "virt-manager",
+            "VirtualBoxVM",
+            "qemu-system-x86_64",
+            "moonlight",
+            "sdl-freerdp",
+            "wlfreerdp",
+            "rdesktop",
+            "krdc",
+            "vinagre",
+            "gnome-connections",
+            "org.gnome.Boxes",
+            "vmware",
+            "vmplayer",
+            "anydesk",
+            "teamviewer",
+            "rustdesk",
+            "parsecd",
+            "nxplayer.bin",
+            "x2goclient",
+            "xpra",
+            "spicy",
+            "looking-glass-client",
+            "scrcpy",
+            "Xephyr",
+            "Xnest",
+        ] {
+            assert!(
+                listed_private(&journal, &window("x", viewer), &[]),
+                "{viewer}"
+            );
+        }
+        let mut by_class = window("x", "java");
+        by_class.aliases = vec!["org.remmina.Remmina".into()];
+        assert!(listed_private(&journal, &plain, &[by_class]));
+        // A page about one is not one.
+        assert!(!listed_private(
+            &journal,
+            &window("qemu manual", "brave"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn listed_windows_are_found_by_any_of_their_names() {
+        let mut vault = window("Passwords", "electron");
+        vault.aliases = vec!["keepassxc".into(), "/opt/bank/app".into()];
+        for listed in ["passwords", "KeePassXC", "/opt/bank", "electron"] {
+            let config = Config {
+                blocked_windows: vec![listed.into()],
+                ..Default::default()
+            };
+            assert!(
+                is_named(&vault, &[], &|t, p| config.is_blocked(t, p)),
+                "{listed}"
+            );
+        }
+    }
+
     fn window(title: &str, app: &str) -> ForegroundWindow {
         ForegroundWindow {
-            hwnd: 1,
+            hwnd: 0,
             title: title.into(),
             process: app.into(),
             app: app.into(),
@@ -2493,6 +2581,7 @@ mod tests {
                 right: 10,
                 bottom: 10,
             },
+            aliases: Vec::new(),
         }
     }
 

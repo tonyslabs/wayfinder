@@ -16,7 +16,7 @@ use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, claude, endpoint, tts, wake};
+use wayfinder::{audio, capture, claude, endpoint, screen, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -61,6 +61,7 @@ Usage:
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
   --window <text>  use the visible window whose title contains <text> instead of the foreground one
+  --pid <n>        use the window of process <n> instead
   --screenshot     let the model see only a screenshot, not the accessibility list
   --no-overlay     answer in the terminal only, without drawing on screen
   --visible-to-capture
@@ -75,9 +76,11 @@ Options:
 ";
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp_millis()
-        .init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn"),
+    )
+    .format_timestamp_millis()
+    .init();
     if let Err(e) = run(std::env::args().skip(1).collect()) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -89,6 +92,7 @@ struct Args {
     positional: Vec<String>,
     delay: Duration,
     window: Option<String>,
+    pid: Option<u32>,
     config: Option<PathBuf>,
     overlay: bool,
     visible_to_capture: bool,
@@ -105,6 +109,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         positional: Vec::new(),
         delay: Duration::from_secs(3),
         window: None,
+        pid: None,
         config: None,
         overlay: true,
         visible_to_capture: false,
@@ -125,6 +130,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--window" => {
                 args.window = Some(iter.next().context("--window needs part of a title")?)
             }
+            "--pid" => args.pid = Some(iter.next().context("--pid needs a process id")?.parse()?),
             "--screenshot" => args.sight = Sight::Screenshot,
             "--times" => args.times = iter.next().context("--times needs a number")?.parse()?,
             "--no-overlay" => args.overlay = false,
@@ -155,7 +161,7 @@ fn run(raw: Vec<String>) -> Result<()> {
         None => config::default_path()?,
     };
     match args.command.as_str() {
-        "uia" => cmd_uia(&target(&args)?),
+        "uia" => cmd_uia(&Config::load(&config_path)?, target(&args)?),
         "caption" => cmd_caption(&args, &config_path),
         "windows" => {
             for w in wayfinder::uia::open_windows(30) {
@@ -336,6 +342,9 @@ fn run(raw: Vec<String>) -> Result<()> {
 
 /// The window a command works on: `--window <text>`, or the foreground one after `--delay`.
 fn target(args: &Args) -> Result<uia::ForegroundWindow> {
+    if let Some(pid) = args.pid {
+        return uia::find_window_of(pid);
+    }
     match &args.window {
         Some(needle) => uia::find_window(needle),
         None => {
@@ -487,8 +496,12 @@ fn made_up_desktop(w: u32, h: u32) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-fn cmd_uia(window: &uia::ForegroundWindow) -> Result<()> {
-    let snapshot = uia::snapshot(window.clone(), teach::MAX_ELEMENTS)?;
+fn cmd_uia(config: &Config, mut window: uia::ForegroundWindow) -> Result<()> {
+    let blocked = |w: &uia::ForegroundWindow| {
+        voice::is_blocked(config, w)
+            .then(|| "this window is on blocked_windows: it is not read".to_string())
+    };
+    let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
     println!(
         "{} ({}) — {} of {} elements, read in {} ms\n",
         snapshot.window.title,
@@ -498,6 +511,12 @@ fn cmd_uia(window: &uia::ForegroundWindow) -> Result<()> {
         snapshot.took_ms
     );
     print!("{}", snapshot.to_prompt());
+    for (id, text) in &snapshot.values {
+        println!("text of [{id}]: {text:?}");
+    }
+    if !snapshot.unread.is_empty() {
+        println!("not read whole: {:?}", snapshot.unread);
+    }
     Ok(())
 }
 

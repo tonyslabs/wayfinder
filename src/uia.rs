@@ -61,16 +61,109 @@ pub struct ForegroundWindow {
     /// The app's own process (the same as `process` here).
     pub app: String,
     pub rect: Rect,
+    /// Other names the same window goes by: its `WM_CLASS`, its process's `comm` and its
+    /// program with its folder.
+    pub aliases: Vec<String>,
 }
 
+/// Programs that show another computer's screen (or a session forwarded from one).
+const REMOTE_VIEWERS: &[&str] = &[
+    "remmina",
+    "virt-viewer",
+    "remote-viewer",
+    "virt-manager",
+    "virtualbox",
+    "qemu",
+    "moonlight",
+    "freerdp",
+    "vncviewer",
+    "rdesktop",
+    "krdc",
+    "vinagre",
+    "gnome-connections",
+    "gnome.connections",
+    "gnome-boxes",
+    "gnome.boxes",
+    "vmware",
+    "vmplayer",
+    "anydesk",
+    "teamviewer",
+    "rustdesk",
+    "parsec",
+    "nxplayer",
+    "x2goclient",
+    "xpra",
+    "spicy",
+    "looking-glass",
+    "scrcpy",
+    "xephyr",
+    "xnest",
+];
+
+/// Programs whose window holds a terminal's buffer, which is never read.
+const TERMINALS: &[&str] = &[
+    "alacritty",
+    "cool-retro-term",
+    "deepin-terminal",
+    "foot",
+    "ghostty",
+    "gnome-terminal-server",
+    "guake",
+    "kgx",
+    "kitty",
+    "konsole",
+    "lxterminal",
+    "mate-terminal",
+    "ptyxis",
+    "qterminal",
+    "sakura",
+    "st",
+    "tabby",
+    "terminator",
+    "tilda",
+    "tilix",
+    "urxvt",
+    "warp-terminal",
+    "wezterm-gui",
+    "xfce4-terminal",
+    "xterm",
+    "yakuake",
+];
+
 impl ForegroundWindow {
+    pub fn is_terminal(&self) -> bool {
+        self.names()
+            .iter()
+            .any(|(_, name)| TERMINALS.contains(&name.to_lowercase().as_str()))
+    }
+
     /// The (title, process) pairs that settings such as `blocked_windows` and `[journal] private`
     /// match.
     pub fn names(&self) -> Vec<(&str, &str)> {
-        vec![
-            (self.title.as_str(), self.process.as_str()),
-            (self.title.as_str(), self.app.as_str()),
-        ]
+        [&self.process, &self.app]
+            .into_iter()
+            .chain(&self.aliases)
+            .map(|name| (self.title.as_str(), name.as_str()))
+            .collect()
+    }
+
+    /// Whether it is known whose window it is. One that is not counts as private.
+    pub fn is_identified(&self) -> bool {
+        !self.process.is_empty()
+    }
+
+    /// Whether it shows another computer: private without being listed. Told by its program and
+    /// class, never by its title.
+    pub fn is_remote_viewer(&self) -> bool {
+        let forwarded = [&self.process, &self.app]
+            .into_iter()
+            .chain(&self.aliases)
+            .any(|n| n == "sshd" || n == "ssh" || n.starts_with("sshd-"));
+        forwarded
+            || self.names().iter().any(|(_, name)| {
+                let name = name.to_lowercase();
+                REMOTE_VIEWERS.iter().any(|v| name.contains(v))
+            })
     }
 }
 
@@ -200,21 +293,85 @@ fn covers(surface: Surface, switchable: bool) -> bool {
     !surface.layered && !surface.see_through && (switchable || !surface.no_picture)
 }
 
-/// The windows that own a window, the nearest first: a dialog's title says little of whose it
-/// is, and its owner's title and process tell.
+/// The windows that may own a window, the nearest first: a dialog's title says little of whose
+/// it is, and its owner's title and process tell. Where the chain cannot be followed to its end,
+/// an unidentified window closes it.
 pub fn owners(window: &ForegroundWindow) -> Vec<ForegroundWindow> {
+    // No window of the screen has this handle: there is nothing to follow.
+    if window.hwnd == 0 {
+        return Vec::new();
+    }
+    follow(window.hwnd, &desktop::owner, &desktop::describe, true)
+}
+
+/// Those `window` says it is a dialog of, without the guesses of `owners`: what is drawn with it.
+pub fn dialog_owners(window: &ForegroundWindow) -> Vec<ForegroundWindow> {
+    follow(window.hwnd, &desktop::owner, &desktop::describe, false)
+}
+
+/// A window of which nothing is known.
+fn unknown(hwnd: isize) -> ForegroundWindow {
+    ForegroundWindow {
+        hwnd,
+        title: String::new(),
+        process: String::new(),
+        app: String::new(),
+        rect: Rect::default(),
+        aliases: Vec::new(),
+    }
+}
+
+fn follow(
+    start: isize,
+    link: &dyn Fn(isize) -> Result<desktop::Link>,
+    describe: &dyn Fn(isize) -> Result<ForegroundWindow>,
+    whole_group: bool,
+) -> Vec<ForegroundWindow> {
     /// Longer than any chain of dialogs.
     const MOST: usize = 8;
-    let mut found = Vec::new();
-    let mut handle = window.hwnd;
-    while found.len() < MOST
-        && let Some(owner) = desktop::owner(handle)
-        && let Ok(described) = desktop::describe(owner)
-    {
-        handle = owner;
-        found.push(described);
+    let known = |handle| describe(handle).unwrap_or_else(|_| unknown(handle));
+    let mut found: Vec<ForegroundWindow> = Vec::new();
+    let mut handle = start;
+    loop {
+        match link(handle) {
+            Ok(desktop::Link::None) => break,
+            Ok(desktop::Link::Group(all)) => {
+                if whole_group {
+                    found.extend(all.into_iter().map(known));
+                }
+                break;
+            }
+            Ok(desktop::Link::Window(owner)) => {
+                let again = owner == start || found.iter().any(|w| w.hwnd == owner);
+                if again || found.len() >= MOST {
+                    found.push(unknown(owner));
+                    break;
+                }
+                let next = known(owner);
+                let readable = next.is_identified();
+                found.push(next);
+                if !readable {
+                    break;
+                }
+                handle = owner;
+            }
+            Err(_) => {
+                found.push(unknown(handle));
+                break;
+            }
+        }
     }
     found
+}
+
+/// The front window of process `pid` that shows on screen.
+pub fn find_window_of(pid: u32) -> Result<ForegroundWindow> {
+    desktop::on_screen()?
+        .into_iter()
+        .filter(|w| w.switchable)
+        .map(|w| w.window)
+        .find(|w| desktop::process_of(w.hwnd) == Some(pid))
+        .with_context(|| format!("process {pid} shows no window"))
 }
 
 /// A top-level window by its handle.
@@ -267,11 +424,7 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
     check_responding(window.hwnd)?;
     let raw = read_tree(window.hwnd)?;
     let total = raw.len();
-    let texts: Vec<RawElement> = raw
-        .iter()
-        .filter(|e| e.unread || !e.value.trim().is_empty())
-        .cloned()
-        .collect();
+    let texts = texts_of(&raw);
     let elements = select_elements(raw, &window.rect, &window.title, max_elements);
     // The title once the controls were read: a browser may have gone to another page meanwhile.
     if let Ok(now) = desktop::describe(window.hwnd) {
@@ -302,6 +455,14 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
         total,
         took_ms: started.elapsed().as_millis(),
     })
+}
+
+/// The elements that show and have something to say of their text.
+fn texts_of(raw: &[RawElement]) -> Vec<RawElement> {
+    raw.iter()
+        .filter(|e| !e.offscreen && (e.unread || !e.value.trim().is_empty()))
+        .cloned()
+        .collect()
 }
 
 fn read_tree(window: isize) -> Result<Vec<RawElement>> {
@@ -445,21 +606,49 @@ const LIVE_TIME: Duration = Duration::from_millis(2500);
 /// The most of a text box's or document's text that is read.
 const VALUE_CHARS: usize = 20_000;
 
+/// Whether a window is, as it is now, one whose controls may be asked about.
+fn may_look(
+    window: &ForegroundWindow,
+    now: &dyn Fn(isize) -> Result<ForegroundWindow>,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> bool {
+    now(window.hwnd).is_ok_and(|w| !blocked(&w))
+}
+
+/// The control with the keyboard focus in `window`, which must be in front and not `blocked`.
+fn focused_in(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<a11y::Node> {
+    may_look(window, &self::window, blocked)
+        .then(|| a11y::focused(window.hwnd).ok())
+        .flatten()
+}
+
 /// Whether the keyboard focus is in a text box or a document (where Delete deletes text).
-pub fn focus_is_text() -> bool {
-    a11y::focused().is_ok_and(|n| holds_text(n.control_type))
+pub fn focus_is_text(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> bool {
+    focused_in(window, blocked).is_some_and(|n| holds_text(n.control_type))
 }
 
 /// Whether what is typed now goes into a password field; `None` when the toolkit does not say
 /// which control has the keyboard focus, or what it is.
-pub fn focus_is_password() -> Option<bool> {
-    a11y::focused().ok()?.password
+pub fn focus_is_password(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<bool> {
+    focused_in(window, blocked)?.password
 }
 
 /// The control that has the keyboard focus, as a list element (numbered 0): its kind and its
 /// name, or what its toolkit calls its kind when it has no name ("search box" in some apps).
-pub fn focused_element() -> Option<UiElement> {
-    let node = a11y::focused().ok()?;
+pub fn focused_element(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<UiElement> {
+    let node = focused_in(window, blocked)?;
     let name = if node.name.trim().is_empty() {
         node.kind_label
     } else {
@@ -474,12 +663,21 @@ pub fn focused_element() -> Option<UiElement> {
     })
 }
 
-/// The element under a screen point, and the top-level window it belongs to (as a raw handle).
-pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
-    let (node, window) = a11y::element_at(x, y)?;
+/// The element of `window` under a screen point, and the window it was read from. An error when
+/// another window is there, or `window` is `blocked`.
+pub fn element_at(
+    x: i32,
+    y: i32,
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Result<(RawElement, isize)> {
+    if !may_look(window, &self::window, blocked) {
+        anyhow::bail!("the window is not one to look at");
+    }
+    let node = a11y::element_at(x, y, window.hwnd)?;
     let mut element = raw_element(node);
     (element.value, element.unread) = FieldText::default();
-    Ok((element, window))
+    Ok((element, window.hwnd))
 }
 
 /// Whether an element of this type is something a user acts on (a button, a tab, a field…).
@@ -784,6 +982,79 @@ mod tests {
     };
 
     #[test]
+    fn a_hidden_controls_text_is_not_kept() {
+        let mut hidden = raw("Draft", 50004, (0, 0, 10, 10));
+        hidden.value = "not on screen".into();
+        hidden.offscreen = true;
+        let mut shown = hidden.clone();
+        shown.offscreen = false;
+        assert_eq!(texts_of(&[hidden, shown]).len(), 1);
+    }
+
+    #[test]
+    fn a_broken_chain_of_owners_ends_in_an_unidentified_window() {
+        use desktop::Link;
+        let known = |hwnd| {
+            Ok(ForegroundWindow {
+                process: "app".into(),
+                app: "app".into(),
+                ..unknown(hwnd)
+            })
+        };
+        let ids = |all: Vec<ForegroundWindow>| -> Vec<(isize, bool)> {
+            all.iter().map(|w| (w.hwnd, w.is_identified())).collect()
+        };
+        let chain = |link: &dyn Fn(isize) -> Result<Link>| ids(follow(1, link, &known, true));
+        let ends = |h| Ok(if h == 1 { Link::Window(2) } else { Link::None });
+        assert_eq!(chain(&ends), [(2, true)]);
+        // The owner cannot be read.
+        let gone = |_| anyhow::bail!("gone");
+        assert_eq!(
+            ids(follow(1, &ends, &gone, true)),
+            [(2, false)],
+            "unreadable owner"
+        );
+        // Nor can whose it is.
+        assert_eq!(chain(&|_| anyhow::bail!("no answer")), [(1, false)]);
+        // A chain with no end, and one that goes round.
+        let long = chain(&|h| Ok(Link::Window(h + 1)));
+        assert_eq!((long.len(), long.last()), (9, Some(&(10, false))));
+        let round = chain(&|h| Ok(Link::Window(if h == 1 { 2 } else { 1 })));
+        assert_eq!(round, [(2, true), (1, false)]);
+        let group = |_| Ok(Link::Group(vec![5, 6]));
+        assert_eq!(chain(&group), [(5, true), (6, true)]);
+        assert!(follow(1, &group, &known, false).is_empty());
+    }
+
+    #[test]
+    fn a_blocked_or_gone_window_is_not_looked_into() {
+        let window = unknown(1);
+        let same = |h| Ok(unknown(h));
+        assert!(may_look(&window, &same, &|_| false));
+        assert!(!may_look(&window, &same, &|_| true));
+        assert!(!may_look(&window, &|_| anyhow::bail!("gone"), &|_| false));
+        // As it is now, not as it was.
+        let moved = |h| {
+            Ok(ForegroundWindow {
+                title: "Bank".into(),
+                ..unknown(h)
+            })
+        };
+        assert!(!may_look(&window, &moved, &|w| w.title == "Bank"));
+    }
+
+    #[test]
+    fn terminals_are_told_by_their_names() {
+        let mut w = unknown(1);
+        assert!(!w.is_terminal());
+        w.process = "gnome-terminal-server".into();
+        assert!(w.is_terminal());
+        w.process = "python3".into();
+        w.aliases = vec!["terminator".into(), "Terminator".into()];
+        assert!(w.is_terminal());
+    }
+
+    #[test]
     fn hidden_empty_and_outside_elements_are_dropped() {
         let mut hidden = raw("Hidden", 50000, (10, 10, 50, 30));
         hidden.offscreen = true;
@@ -973,6 +1244,7 @@ mod tests {
                     right: 1100,
                     bottom: 600,
                 },
+                aliases: Vec::new(),
             },
             elements: vec![UiElement {
                 id: 1,

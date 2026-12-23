@@ -20,7 +20,7 @@ Llamarlo por su nombre o con una tecla, pedirle algo en español o inglés y que
 ## Estado
 
 - [x] Compila y pasa los tests en Linux
-- [ ] Lectura de ventanas y controles
+- [x] Lectura de ventanas y controles
 - [ ] Capturas, anillo en pantalla y atajos
 - [ ] Gemini para el modelo y la voz
 - [ ] Acciones, música, voz hablada y bandeja

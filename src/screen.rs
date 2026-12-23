@@ -147,11 +147,11 @@ pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> 
 
 /// Types `text` on the keyboard into the window, which must be in front (keys of a calculation,
 /// a name to search).
-pub fn keys(window: &ForegroundWindow, text: &str) -> Result<()> {
+pub fn keys(window: &ForegroundWindow, text: &str, blocked: Blocked) -> Result<()> {
     if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can type in it");
     }
-    act::type_keys(text)
+    act::type_keys(window, text, &|w| blocked(w).is_some())
 }
 
 /// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`). Says
@@ -200,8 +200,13 @@ pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
 }
 
 /// The control under a point of the screen: (name, kind, is a control, its top-level window).
-pub fn element_at(x: i32, y: i32) -> Result<(String, String, bool, isize)> {
-    let (element, root) = uia::element_at(x, y)?;
+pub fn element_at(
+    x: i32,
+    y: i32,
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Result<(String, String, bool, isize)> {
+    let (element, root) = uia::element_at(x, y, window, blocked)?;
     Ok((
         element.name,
         uia::kind_name(element.control_type).to_string(),
@@ -251,6 +256,7 @@ mod tests {
             process: "browser".into(),
             app: "browser".into(),
             rect: Rect::default(),
+            aliases: Vec::new(),
         };
         let blocked = |w: &ForegroundWindow| w.title.contains("Bank").then(|| "blocked".into());
         assert!(check_in(&tab, &mut window, &blocked).is_ok());

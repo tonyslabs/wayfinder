@@ -27,8 +27,9 @@ fn main() {
     } else {
         "wayfinder.log"
     });
-    let mut logger =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let mut logger = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn"),
+    );
     logger.format_timestamp_millis();
     if let Some(file) = log {
         logger.target(env_logger::Target::Pipe(Box::new(file)));

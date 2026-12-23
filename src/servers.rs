@@ -582,6 +582,7 @@ mod tests {
                 right: 1,
                 bottom: 1,
             },
+            aliases: Vec::new(),
         };
         let snapshot = crate::uia::UiSnapshot {
             values: Vec::new(),

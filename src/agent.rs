@@ -640,12 +640,13 @@ fn steps_until_the_end(
             (Planned::Press { shortcut, .. }, None)
                 if matches!(shortcut.key, VK_RETURN | VK_SPACE) =>
             {
-                crate::uia::focused_element()
+                crate::uia::focused_element(&window, &|w| blocked(w).is_some())
             }
             _ => None,
         };
         let used = key_uses(&planned, field.as_ref(), &snapshot);
-        let risk = risky(&planned, field.as_ref(), focus_is_text).or_else(|| match &planned {
+        let in_text = || focus_is_text(&window, &|w| blocked(w).is_some());
+        let risk = risky(&planned, field.as_ref(), &in_text).or_else(|| match &planned {
             Planned::Press { shortcut, .. }
                 if used.is_some() || blind_space(shortcut, field.as_ref(), steps) =>
             {
@@ -751,7 +752,7 @@ fn steps_until_the_end(
                         Some(Some(true)) => {
                             info!("the user said yes, the second time");
                             show(Status::Acting, &progress, anchor);
-                            if let Err(e) = carry_out(&planned, &window) {
+                            if let Err(e) = carry_out(&planned, &window, blocked) {
                                 info!("the step failed: {}", why_for_log(&e));
                                 return Ok(Ending::Stopped(format!("{e:#}")));
                             }
@@ -822,7 +823,7 @@ fn steps_until_the_end(
                     Ok(front) => opened = Some(front),
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
-            } else if let Err(e) = carry_out(&planned, &window) {
+            } else if let Err(e) = carry_out(&planned, &window, blocked) {
                 // The window changed between reading it and using it, or the step cannot be
                 // done that way: read it again and ask the model for another.
                 if misses < MISS_LIMIT
@@ -1564,7 +1565,7 @@ fn what_it_does(element: &UiElement) -> &str {
 fn risky(
     planned: &Planned,
     typed_into: Option<&UiElement>,
-    focus_is_text: fn() -> bool,
+    focus_is_text: &dyn Fn() -> bool,
 ) -> Option<(Option<Rect>, Option<u16>)> {
     match planned {
         Planned::Use {
@@ -2516,7 +2517,7 @@ fn says_nothing(name: &str) -> bool {
         || matches!(name.trim().to_lowercase().as_str(), "button" | "botón")
 }
 
-fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
+fn carry_out(planned: &Planned, window: &ForegroundWindow, blocked: Blocked) -> Result<()> {
     match planned {
         Planned::Use {
             action,
@@ -2532,7 +2533,7 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
         }
         Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
         Planned::Keys { text } => {
-            screen::keys(window, text)?;
+            screen::keys(window, text, blocked)?;
             info!("typed {} characters on the keyboard", text.chars().count());
         }
         Planned::Scroll { down, element } => {
@@ -2628,7 +2629,7 @@ mod tests {
     /// `risky` with the keyboard focus out of any text, whatever has it on this desktop.
     #[allow(clippy::type_complexity)]
     fn risky(planned: &Planned, typed: Option<&UiElement>) -> Option<(Option<Rect>, Option<u16>)> {
-        super::risky(planned, typed, || false)
+        super::risky(planned, typed, &|| false)
     }
 
     fn window(title: &str, app: &str) -> ForegroundWindow {
@@ -2638,6 +2639,7 @@ mod tests {
             process: app.into(),
             app: app.into(),
             rect: Rect::default(),
+            aliases: Vec::new(),
         }
     }
 
@@ -3151,6 +3153,7 @@ mod tests {
             process: app.into(),
             app: app.into(),
             rect: Rect::default(),
+            aliases: Vec::new(),
         }
     }
 
@@ -3578,11 +3581,11 @@ mod tests {
     fn delete_is_left_to_the_user_except_in_a_text() {
         let press = |key: &str| plan(&step("press", None, key), &[], &[]).unwrap();
         let delete = press("Delete");
-        assert!(super::risky(&delete, None, || false).is_some());
-        assert!(super::risky(&delete, None, || true).is_none());
+        assert!(super::risky(&delete, None, &|| false).is_some());
+        assert!(super::risky(&delete, None, &|| true).is_none());
         // What else sends, deletes or closes is the user's wherever the focus is.
         for key in ["Enter", "ctrl+enter", "ctrl+d", "ctrl+w", "alt+F4"] {
-            assert!(super::risky(&press(key), None, || true).is_some(), "{key}");
+            assert!(super::risky(&press(key), None, &|| true).is_some(), "{key}");
         }
     }
 

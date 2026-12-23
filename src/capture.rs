@@ -28,7 +28,7 @@ pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
                 log::warn!("the window did not paint itself ({e:#}); copying the screen");
             }
             let covering = covering(window.hwnd, &uia::shown_windows()?, &|w| {
-                uia::owners(w).iter().any(|o| o.hwnd == window.hwnd)
+                uia::dialog_owners(w).iter().any(|o| o.hwnd == window.hwnd)
             });
             let image = monitor_without(window.rect, &covering)?;
             if !covering.is_empty() && image.is_black() {
@@ -229,6 +229,7 @@ mod tests {
                 process: "app.exe".into(),
                 app: "app.exe".into(),
                 rect,
+                aliases: Vec::new(),
             },
             covers: !see_through,
             see_through,
