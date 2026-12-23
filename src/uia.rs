@@ -637,6 +637,16 @@ pub fn focused_value(
         .flatten()
 }
 
+/// The traits of the focused field (see `a11y::FieldTraits`).
+pub fn focused_traits(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<a11y::FieldTraits> {
+    may_look(window, &self::window, blocked)
+        .then(|| a11y::focused_traits(window.hwnd).ok())
+        .flatten()
+}
+
 /// What is known of the control with the keyboard focus (see `act::Focus`).
 pub fn focused_field(
     window: &ForegroundWindow,

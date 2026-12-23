@@ -90,6 +90,7 @@ const STATE_ENABLED: u32 = 8;
 const STATE_EXPANDABLE: u32 = 9;
 const STATE_EXPANDED: u32 = 10;
 const STATE_MULTI_LINE: u32 = 17;
+const STATE_SINGLE_LINE: u32 = 26;
 const ROLE_DOCUMENT_WEB: u32 = 95;
 const STATE_EDITABLE: u32 = 7;
 const STATE_FOCUSABLE: u32 = 11;
@@ -722,6 +723,43 @@ pub fn focused(window: isize) -> Result<Node> {
     }
     let (seen, complete) = read(window, READ_MOST, LOOK_LIMIT, false)?;
     focused_of(seen, complete)
+}
+
+/// What tells whether the focused field is one Enter searches from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FieldTraits {
+    /// The app or the page says it is a search box.
+    pub search: bool,
+    /// It says it holds one line, and not several.
+    pub single_line: bool,
+    /// Its toolkit says it is not for a password.
+    pub not_password: bool,
+    /// It has no name of its own.
+    pub unnamed: bool,
+}
+
+/// Chromium writes the ARIA role in `xml-roles` and the type of an input in `text-input-type`.
+fn traits_of(attributes: &[(String, String)], states: u64, node: &Node) -> FieldTraits {
+    FieldTraits {
+        search: attributes.iter().any(|(k, v)| {
+            (k == "xml-roles" && v.split_whitespace().any(|r| r == "searchbox"))
+                || (k == "text-input-type" && v == "search")
+        }),
+        single_line: has(states, STATE_SINGLE_LINE) && !has(states, STATE_MULTI_LINE),
+        not_password: node.password == Some(false),
+        unnamed: node.name.trim().is_empty(),
+    }
+}
+
+/// The traits of the control with the keyboard focus, `window` being the one in front.
+pub fn focused_traits(window: isize) -> Result<FieldTraits> {
+    if desktop::foreground()?.hwnd != window {
+        bail!("another window has the keyboard");
+    }
+    let (bus, seen, complete) = read_on(window, READ_MOST, LOOK_LIMIT, false)?;
+    let focus = focused_seen(seen, complete)?;
+    let attributes = bus.attributes(&focus.id).unwrap_or_default();
+    Ok(traits_of(&attributes, focus.states, &focus.node))
 }
 
 /// All the text of the control with the keyboard focus, `window` being the one in front. Never

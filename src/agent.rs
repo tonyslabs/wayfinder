@@ -18,6 +18,7 @@
 //!   another app, which it then follows; it never types into a password field, stops after
 //!   `max_steps`, and stops when it repeats itself.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -38,6 +39,7 @@ use crate::intent;
 use crate::lessons::TYPED_KEYS;
 use crate::logged;
 use crate::overlay::{Mark, Overlay, Status};
+use crate::platform::a11y::FieldTraits;
 use crate::platform::input;
 use crate::screen::{self, Blocked, OffLimits};
 use crate::strings::{self, Strings};
@@ -282,6 +284,8 @@ fn steps_until_the_end(
     let mut seen: Vec<SeenText> = Vec::new();
     // The field the step just before typed into: Enter after typing into a search box searches.
     let mut typed_into: Option<UiElement> = None;
+    // The texts Enter was already pressed on, by Wayfinder or the user.
+    let mut searched_for: Vec<String> = Vec::new();
     let mut notes = task.notes.clone();
     // Said to the model once, with the next call: what went wrong with the step before.
     let mut retry_note: Option<String> = None;
@@ -698,11 +702,25 @@ fn steps_until_the_end(
         // Not read, or an address the user did not say: theirs to press.
         let held = enter
             .then(|| {
+                let traits = OnceCell::new();
+                let traits = || {
+                    *traits.get_or_init(|| {
+                        crate::uia::focused_traits(&window, &|w| blocked(w).is_some())
+                            .unwrap_or_default()
+                    })
+                };
                 enter_held(
                     &planned,
                     typed_into.as_ref(),
-                    value.is_some(),
+                    value.as_deref(),
                     goes_to.as_ref(),
+                    task.request,
+                    // A field may be taken for a search box without saying so only for a text
+                    // not yet searched, on a window with nothing risky to confirm.
+                    value.as_deref().is_some_and(|v| {
+                        !searched_for.contains(&apps::plain(v)) && !shows_risk(&snapshot.elements)
+                    }),
+                    traits,
                     |f| has_the_keyboard(f, &window, blocked),
                 )
             })
@@ -716,7 +734,9 @@ fn steps_until_the_end(
         } else {
             field.as_ref()
         };
-        let risk = risky(&planned, judged, &in_text).or_else(|| match &planned {
+        // An Enter that runs a search (`held` says why not) sends nothing.
+        let own = risky(&planned, judged, &in_text).filter(|_| searched.is_none());
+        let risk = own.or_else(|| match &planned {
             Planned::Press { shortcut, .. }
                 if used.is_some() || blind_space(shortcut, field.as_ref(), steps) =>
             {
@@ -1028,6 +1048,14 @@ fn steps_until_the_end(
         let switched = matches!(planned, Planned::Switch { .. });
         misses = 0;
         may_change_view = matches!(step.action.as_str(), "click" | "press" | "drag");
+        // Moving about with Tab or the arrows loads nothing.
+        let moves_only = matches!(&planned, Planned::Press { shortcut, .. }
+            if matches!(shortcut.key, VK_TAB | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN)
+                && !shortcut.has(VK_CONTROL)
+                && !shortcut.has(VK_MENU));
+        if enter && let Some(v) = &value {
+            searched_for.push(apps::plain(v));
+        }
         steps.push(planned.into_done(by_user));
         shown_before = Some(view);
         std::thread::sleep(task.pace.settle());
@@ -1067,6 +1095,10 @@ fn steps_until_the_end(
         match screen::current(&window) {
             Some(now) => window = now,
             None => return Ok(Ending::Stopped(say.window_closed.into())),
+        }
+        // A click or a key may load another page: the model is not asked about one half there.
+        if may_change_view && !moves_only && queue.is_empty() && !task.teach {
+            wait_to_settle(&mut window, flags, blocked);
         }
     }
     Ok(Ending::Stopped(
@@ -1773,11 +1805,8 @@ fn is_text_field(kind: &str) -> bool {
     matches!(kind, "edit" | "document" | "combobox")
 }
 
-/// Why the steps planned ahead no longer fit a window a step changed, if they do not: much of it
-/// is new or gone (a chat, a page or a dialog opened), or a field came up while the next step
-/// types: the new one may be the field meant, as a chat's message box is, though the one the
-/// step names is still there.
-fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step) -> Option<String> {
+/// The share of the controls, of then and now together, that are not in both.
+fn changed_share(before: &[(&'static str, String)], now: &[UiElement]) -> f32 {
     let mut left: HashMap<(&str, &str), usize> = HashMap::new();
     for (kind, name) in before {
         *left.entry((kind, name.as_str())).or_default() += 1;
@@ -1792,11 +1821,19 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
         }
     }
     let all = before.len() + now.len() - same;
-    let changed = if all == 0 {
+    if all == 0 {
         0.0
     } else {
         1.0 - same as f32 / all as f32
-    };
+    }
+}
+
+/// Why the steps planned ahead no longer fit a window a step changed, if they do not: much of it
+/// is new or gone (a chat, a page or a dialog opened), or a field came up while the next step
+/// types: the new one may be the field meant, as a chat's message box is, though the one the
+/// step names is still there.
+fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step) -> Option<String> {
+    let changed = changed_share(before, now);
     if changed > VIEW_CHANGED {
         return Some(format!("{:.0} % of the window changed", changed * 100.0));
     }
@@ -1811,6 +1848,32 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
     }
     None
 }
+
+// What a field one writes to people holds.
+const MESSAGE: &[&str] = &[
+    "message",
+    "mensaje",
+    "comment",
+    "comentario",
+    "reply",
+    "responder",
+    "respuesta",
+];
+// What a search goes through, when the name starts with it ("Search messages"), or else
+// whom one writes to.
+const PEOPLE: &[&str] = &[
+    "messages",
+    "mensajes",
+    "comments",
+    "comentarios",
+    "replies",
+    "respuestas",
+    "chat",
+    "group",
+    "grupo",
+    "channel",
+    "canal",
+];
 
 /// A search box: a combo box (a search with suggestions), or a field whose name says it searches,
 /// which browsers' address bars do ("Address and search bar", "Search or enter address"). A
@@ -1830,31 +1893,6 @@ pub(crate) fn is_search_field(kind: &str, name: &str) -> bool {
         "want to listen",
         "quieres reproducir",
         "quieres escuchar",
-    ];
-    // What a field one writes to people holds.
-    const MESSAGE: &[&str] = &[
-        "message",
-        "mensaje",
-        "comment",
-        "comentario",
-        "reply",
-        "responder",
-        "respuesta",
-    ];
-    // What a search goes through, when the name starts with it ("Search messages"), or else
-    // whom one writes to.
-    const PEOPLE: &[&str] = &[
-        "messages",
-        "mensajes",
-        "comments",
-        "comentarios",
-        "replies",
-        "respuestas",
-        "chat",
-        "group",
-        "grupo",
-        "channel",
-        "canal",
     ];
     let name = apps::plain(name);
     let words: Vec<&str> = name.split_whitespace().collect();
@@ -2223,6 +2261,39 @@ fn wait_for_controls(window: &mut ForegroundWindow, flags: &Flags, blocked: Bloc
         last,
         since.elapsed().as_millis()
     );
+}
+
+/// How often a window is looked at, and for how long at most, while it settles after a click.
+const SETTLE_LOOK: Duration = Duration::from_millis(400);
+const SETTLE_WAIT: Duration = Duration::from_secs(5);
+/// The share of controls that may still change in a settled window: a clock, a counter.
+const SETTLED: f32 = 0.1;
+
+/// Waits until a window shows the same title and nearly the same controls twice in a row, or
+/// `SETTLE_WAIT`. The user taking over or speaking ends the wait.
+fn wait_to_settle(window: &mut ForegroundWindow, flags: &Flags, blocked: Blocked) {
+    let since = Instant::now();
+    let mut last: Option<(String, Vec<(&'static str, String)>)> = None;
+    while since.elapsed() < SETTLE_WAIT
+        && !flags.cancel.load(Ordering::Relaxed)
+        && !flags.paused.load(Ordering::Relaxed)
+        && !flags.interject.load(Ordering::Relaxed)
+    {
+        if let Some(now) = screen::current(window) {
+            *window = now;
+        }
+        // What cannot be read is told of by the step that reads it next.
+        let Ok(read) = screen::read(window, MAX_ELEMENTS, blocked) else {
+            return;
+        };
+        if last.as_ref().is_some_and(|(title, before)| {
+            *title == window.title && changed_share(before, &read.elements) <= SETTLED
+        }) {
+            return;
+        }
+        last = Some((window.title.clone(), controls(&read.elements)));
+        std::thread::sleep(SETTLE_LOOK);
+    }
 }
 
 /// Words a task that only asks to scroll is made of: "scroll down", "scroll the list down a bit",
@@ -2716,22 +2787,46 @@ fn adopts(the_one: bool, front: isize, before: &[isize]) -> bool {
 
 /// Why an Enter does not run a search on its own, if it does not: said in the log, with nothing
 /// of what the window shows. The keyboard is asked for last, and only if all else allows it.
+#[allow(clippy::too_many_arguments)]
 fn enter_held(
     planned: &Planned,
     typed_into: Option<&UiElement>,
-    readable: bool,
+    value: Option<&str>,
     goes_to: Option<&Address>,
+    request: &str,
+    may_guess: bool,
+    traits: impl Fn() -> FieldTraits,
     has_keyboard: impl FnOnce(&UiElement) -> bool,
 ) -> Option<&'static str> {
     let Some(field) = typed_into else {
         return Some("no field was typed into just before");
     };
-    if !readable {
-        Some("the field cannot be read")
-    } else if goes_to.is_some() {
-        Some("it holds an address the user did not say")
-    } else if risky(planned, Some(field), &|| false).is_some() {
-        Some("it is not Enter alone in a search box")
+    let Some(value) = value else {
+        return Some("the field cannot be read");
+    };
+    let alone = matches!(planned, Planned::Press { shortcut, .. }
+        if shortcut.key == VK_RETURN && shortcut.modifiers.is_empty());
+    if goes_to.is_some() {
+        return Some("it holds an address the user did not say");
+    }
+    if !alone {
+        return Some("it is not Enter alone");
+    }
+    // Its name says so, or the app does, or it is a one-line field with no name where what the
+    // user asked to search for was written.
+    let searches = risky(planned, Some(field), &|| false).is_none()
+        || (is_text_field(field.kind) && !is_for_writing(field.whole_name()) && {
+            let t = traits();
+            t.search
+                || (may_guess
+                    && t.unnamed
+                    && field.kind != "combobox"
+                    && t.single_line
+                    && t.not_password
+                    && asks_to_search_for(request, value))
+        });
+    if !searches {
+        Some("it is not a search box")
     } else if !has_keyboard(field) {
         Some("the field lost the keyboard")
     } else {
@@ -2739,10 +2834,98 @@ fn enter_held(
     }
 }
 
+/// Whether the page shows a control that is left to the user: an Enter in it could confirm what
+/// that one does. The browser's own buttons (close a tab) are outside the page and do not count;
+/// with no page told apart, every control does.
+fn shows_risk(elements: &[UiElement]) -> bool {
+    let pages: Vec<Rect> = elements
+        .iter()
+        .filter(|e| e.kind == "document")
+        .map(|e| e.rect)
+        .collect();
+    elements.iter().any(|e| {
+        let (x, y) = e.rect.center();
+        let in_page = pages.is_empty()
+            || pages
+                .iter()
+                .any(|p| (p.left..p.right).contains(&x) && (p.top..p.bottom).contains(&y));
+        in_page && e.kind != "document" && is_risky_control(e)
+    })
+}
+
+/// Whether a field's name says what is written in it goes to someone, or signs in.
+fn is_for_writing(name: &str) -> bool {
+    apps::plain(name).split_whitespace().any(|w| {
+        MESSAGE.contains(&w)
+            || PEOPLE.contains(&w)
+            || matches!(
+                w,
+                "write"
+                    | "escribe"
+                    | "escribir"
+                    | "send"
+                    | "enviar"
+                    | "subject"
+                    | "asunto"
+                    | "email"
+                    | "correo"
+                    | "mail"
+                    | "user"
+                    | "usuario"
+                    | "password"
+                    | "contrasena"
+                    | "address"
+                    | "direccion"
+            )
+    })
+}
+
+/// Whether the request asks to search for `text`: its words follow a word for searching, with
+/// only articles and words for what is searched between ("busca la serie HIMYM"). Anything else
+/// there ("busca Ana y comenta genial") may be for someone, or confirm something.
+fn asks_to_search_for(request: &str, text: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "search", "find", "busca", "buscar", "buscame", "buscalo", "busque",
+    ];
+    const BETWEEN: &[&str] = &[
+        "el", "la", "los", "las", "un", "una", "unos", "unas", "al", "del", "a", "de", "en",
+        "serie", "pelicula", "cancion", "video", "capitulo", "the", "an", "of", "in", "for",
+        "series", "show", "movie", "film", "song", "episode", "chapter",
+    ];
+    let words = |t: &str| -> Vec<String> {
+        apps::plain(t)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let (request, text) = (words(request), words(text));
+    if text.is_empty() || text.len() > request.len() {
+        return false;
+    }
+    request.windows(text.len()).enumerate().any(|(at, w)| {
+        w == text.as_slice()
+            && request[..at]
+                .iter()
+                .rev()
+                .find(|w| ASKS.contains(&w.as_str()) || !BETWEEN.contains(&w.as_str()))
+                .is_some_and(|w| ASKS.contains(&w.as_str()))
+    })
+}
+
 /// Whether the control with the keyboard is `field`.
 fn has_the_keyboard(field: &UiElement, window: &ForegroundWindow, blocked: Blocked) -> bool {
-    crate::uia::focused_element(window, &|w| blocked(w).is_some())
-        .is_some_and(|now| same_field(field, &now))
+    let Some(mut now) = crate::uia::focused_element(window, &|w| blocked(w).is_some()) else {
+        return false;
+    };
+    // One with no name is listed with none, and read as the focus by what its kind is called.
+    if field.name.is_empty()
+        && crate::uia::focused_traits(window, &|w| blocked(w).is_some()).is_some_and(|t| t.unnamed)
+    {
+        now.name.clear();
+        now.full_name = None;
+    }
+    same_field(field, &now)
 }
 
 /// The same field: its kind, its name and its place. It may grow or shift sideways as it is
@@ -4219,19 +4402,129 @@ mod tests {
         let enter = plan(&step("press", None, "Enter"), &[], &[]).unwrap();
         let search = element(0, "edit", "Search");
         let plain = element(0, "edit", "Subject");
-        let held =
-            |field, readable, goes_to, kept| enter_held(&enter, field, readable, goes_to, |_| kept);
+        let held = |field, value, goes_to, kept| {
+            enter_held(
+                &enter,
+                field,
+                value,
+                goes_to,
+                "write x",
+                true,
+                FieldTraits::default,
+                |_| kept,
+            )
+        };
         let away = Address::Unasked("example.com".into());
-        assert_eq!(held(Some(&search), true, None, true), None);
+        let x = Some("x");
+        assert_eq!(held(Some(&search), x, None, true), None);
         for (why, expected) in [
-            (held(None, true, None, true), "no field was typed into"),
-            (held(Some(&search), false, None, true), "cannot be read"),
-            (held(Some(&search), true, Some(&away), true), "an address"),
-            (held(Some(&plain), true, None, true), "search box"),
-            (held(Some(&search), true, None, false), "lost the keyboard"),
+            (held(None, x, None, true), "no field was typed into"),
+            (held(Some(&search), None, None, true), "cannot be read"),
+            (held(Some(&search), x, Some(&away), true), "an address"),
+            (held(Some(&plain), x, None, true), "search box"),
+            (held(Some(&search), x, None, false), "lost the keyboard"),
         ] {
             assert!(why.is_some_and(|w| w.contains(expected)), "{why:?}");
         }
+    }
+
+    #[test]
+    fn a_search_box_with_no_name_is_told_by_the_app_or_by_the_request() {
+        let enter = plan(&step("press", None, "Enter"), &[], &[]).unwrap();
+        let line = FieldTraits {
+            search: false,
+            single_line: true,
+            not_password: true,
+            unnamed: true,
+        };
+        let searches = |name, value, request: &str, traits: FieldTraits| {
+            let field = element(0, "edit", name);
+            enter_held(
+                &enter,
+                Some(&field),
+                Some(value),
+                None,
+                request,
+                true,
+                || traits,
+                |_| true,
+            )
+            .is_none()
+        };
+        let asked = "abre Disney Plus busca HIMYM y reproduce";
+        assert!(searches("", "HIMYM", asked, line));
+        assert!(searches("", "HIMYM", "busca la serie himym", line));
+        let says = FieldTraits {
+            search: true,
+            ..FieldTraits::default()
+        };
+        assert!(searches("", "HIMYM", "pon HIMYM", says));
+        // With a name that does not say it searches, it is asked about.
+        let named = FieldTraits {
+            unnamed: false,
+            ..line
+        };
+        assert!(!searches("Titulo", "HIMYM", asked, named));
+        let twice = "abre una nueva pestaña y busca Disney Plus busca HIMYM";
+        assert!(searches("", "HIMYM", twice, line));
+        for name in ["Message Ana", "Mensaje", "Asunto", "Correo", "Escribe algo"] {
+            assert!(!searches(name, "HIMYM", asked, line), "{name}");
+            assert!(!searches(name, "HIMYM", asked, says), "{name}");
+        }
+        // Several lines (a chat), perhaps a password, or nothing said of it.
+        for traits in [
+            FieldTraits {
+                single_line: false,
+                ..line
+            },
+            FieldTraits {
+                not_password: false,
+                ..line
+            },
+        ] {
+            assert!(!searches("", "HIMYM", asked, traits));
+        }
+        // Not what was to be searched.
+        assert!(!searches("", "hola", "busca a Ana y escribele hola", line));
+        assert!(!searches("", "HIMYM", "escribe HIMYM", line));
+        assert!(!searches("", "HIMYM otra", asked, line));
+    }
+
+    #[test]
+    fn what_is_done_after_a_search_is_not_searched() {
+        for (request, text) in [
+            ("busca Ana y transfiérele 50", "50"),
+            ("busca iPhone y compra 2", "2"),
+            ("busca foto y renómbrala vacaciones", "vacaciones"),
+            ("busca Ana y comenta genial", "genial"),
+            ("find Ana and message hello", "hello"),
+            ("busca el repo demo y bórralo", "demo"),
+            ("busca Ana luego 50", "50"),
+        ] {
+            assert!(!asks_to_search_for(request, text), "{request}");
+        }
+        assert!(asks_to_search_for("search for the movie Up", "Up"));
+    }
+
+    #[test]
+    fn a_risky_control_in_the_page_stops_the_guess() {
+        let at = |kind, name, top: i32| {
+            let mut e = element(0, kind, name);
+            e.rect = Rect {
+                left: 0,
+                top,
+                right: 10,
+                bottom: top + 10,
+            };
+            e
+        };
+        let mut page = at("document", "Page", 100);
+        page.rect.right = 500;
+        page.rect.bottom = 500;
+        let close = at("button", "Cerrar", 0);
+        assert!(!shows_risk(&[page.clone(), close.clone()]));
+        assert!(shows_risk(&[page, at("button", "Eliminar", 200)]));
+        assert!(shows_risk(&[close]));
     }
 
     #[test]
