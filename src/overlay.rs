@@ -166,6 +166,12 @@ impl Overlay {
         })
     }
 
+    /// Whether what it draws is seen: its thread lives and a compositor runs.
+    pub fn visible(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+            && crate::platform::desktop::composited()
+    }
+
     /// Draws the ring around `mark`, with `label` next to it. It replaces any drawing shown.
     pub fn point(&self, mark: Mark, label: &str) {
         self.send(Command::Point {
@@ -1659,7 +1665,7 @@ mod tests {
     #[test]
     fn what_waits_for_the_user_stays_as_long_as_the_wait() {
         let shown = time_on_screen(Status::Confirm, "Ok").unwrap();
-        assert!(shown > crate::app::CONFIRM_LIMIT);
+        assert!(shown > crate::agent::CONFIRM_LIMIT);
         assert!(shown > crate::agent::PAUSE_LIMIT);
         assert_eq!(time_on_screen(Status::Thinking, "Ok"), None);
         assert_eq!(

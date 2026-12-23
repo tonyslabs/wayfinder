@@ -25,17 +25,20 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use log::info;
 
+use crate::act::VK_SHIFT;
 use crate::act::{
     self, Key, Shortcut, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use crate::apps;
-use crate::brain::{Brain, Language, Step};
+use crate::brain::{self, Brain, Language, Step};
 use crate::config::Pace;
+use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
 use crate::intent;
 use crate::lessons::TYPED_KEYS;
 use crate::logged;
 use crate::overlay::{Mark, Overlay, Status};
+use crate::platform::input;
 use crate::screen::{self, Blocked, OffLimits};
 use crate::strings::{self, Strings};
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
@@ -44,6 +47,8 @@ use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
 pub(crate) const PAUSE_LIMIT: Duration = Duration::from_secs(60);
+/// How long a risky step waits for the user.
+pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
 /// The most steps a run takes, for each call to the model it may make: steps planned together
 /// (`then`) are carried out without asking again.
 const STEPS_PER_CALL: usize = 4;
@@ -71,11 +76,20 @@ const OTHER_WINDOWS: usize = 8;
 /// The longest a window's title is in that list.
 const TITLE_CHARS: usize = 60;
 
-/// The user's side of the safety gate. The resident app implements it with low-level input hooks;
-/// the terminal has none, so there risky steps simply stop the run.
+/// The user's side of the safety gate (`gate::TaskGate` implements it with a watch on the
+/// keyboard and the mouse).
 pub trait Gate: Send + Sync {
-    /// Watch the user's physical input from now on (it pauses the run), or stop watching.
-    fn watch(&self, on: bool);
+    /// Watch the user's physical input from now on (it pauses the run), or stop watching. False
+    /// when it cannot be watched: then nothing is done.
+    fn watch(&self, on: bool) -> bool;
+    /// Whether it is still watching.
+    fn alive(&self) -> bool;
+    /// What the next `confirm` is about: the window its click has to land on, and the modifiers
+    /// held with its key.
+    fn expect(&self, _window: isize, _modifiers: u32) {}
+    /// The moment to read the request is over: a hand that only moved the mouse in it has not
+    /// taken over. A click or a key still pauses.
+    fn forgive_moves(&self, _flags: &Flags) {}
     /// Waits for the user to do a risky step themselves: a physical click inside `rect`, or the
     /// physical `key`. Anything else they do or Esc is a no; Shift means they want to talk.
     fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation;
@@ -94,11 +108,16 @@ pub enum Confirmation {
     Talk,
 }
 
-/// The terminal's gate: nobody can confirm.
+/// No gate: nothing is watched, so no task runs.
 pub struct NoGate;
 
 impl Gate for NoGate {
-    fn watch(&self, _on: bool) {}
+    fn watch(&self, _on: bool) -> bool {
+        false
+    }
+    fn alive(&self) -> bool {
+        false
+    }
     fn confirm(&self, _flags: &Flags, _rect: Option<Rect>, _key: Option<u16>) -> Confirmation {
         Confirmation::No
     }
@@ -142,6 +161,11 @@ pub struct Task<'a> {
     /// The longest side of a screenshot, for a window whose controls cannot be read: its steps
     /// are chosen from a picture of it (see `Brain::step_from_screenshot`).
     pub screenshot_max_side: u32,
+    /// Which other windows keep this one from being pictured; it only answers (asking it
+    /// changes nothing).
+    pub hidden: &'a dyn Fn(&ForegroundWindow) -> bool,
+    /// Terminals may be pictured (`capture_terminals`).
+    pub capture_terminals: bool,
 }
 
 /// Says the first text and shows the second, together, where the anchor is.
@@ -204,8 +228,14 @@ pub fn run(
 ) -> Result<Report> {
     let started = Instant::now();
     let mut steps = Vec::new();
-    gate.watch(true);
-    let ending = steps_until_the_end(brain, task, flags, gate, overlay, say, blocked, &mut steps);
+    let ending = if !overlay.is_some_and(Overlay::visible) {
+        // What is about to be done has to be seen.
+        Ok(Ending::Stopped(say.no_overlay.into()))
+    } else if gate.watch(true) {
+        steps_until_the_end(brain, task, flags, gate, overlay, say, blocked, &mut steps)
+    } else {
+        Ok(Ending::Stopped(say.cannot_watch.into()))
+    };
     gate.watch(false);
     let ending = match ending {
         // Dropped while a step was being planned: what was done so far still counts.
@@ -255,6 +285,9 @@ fn steps_until_the_end(
     let mut notes = task.notes.clone();
     // Said to the model once, with the next call: what went wrong with the step before.
     let mut retry_note: Option<String> = None;
+    // The model asked to see the window, and whether it has in this step.
+    let mut wants_picture = false;
+    let mut looked = false;
     // Steps in a row that could not be used (a name not in the list, a control gone).
     let mut misses = 0;
     // What the window showed when the last step was done, until it is read again, and how many
@@ -382,15 +415,14 @@ fn steps_until_the_end(
         // Few controls (a game, a canvas, a remote desktop): the step is chosen from a picture
         // of the window, and a click is a spot of it. Without a
         // picture, opening an app, switching windows and keys still work; a step that needs a
-        // control ends the task.
+        // control ends the task. The model may also ask to see it, when what it needs is not in
+        // the list.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
-        let picture = if bare && !task.teach && queue.is_empty() {
-            // TODO(phase 5): `blocked` notes what it is asked about; the windows around the one
-            // pictured want a predicate without effects, and `capture_terminals` the settings.
-            let hidden = |w: &ForegroundWindow| blocked(w).is_some();
+        let look = std::mem::take(&mut wants_picture);
+        let picture = if (bare || look) && !task.teach && queue.is_empty() {
             let rules = screen::Pictures {
-                hidden: &hidden,
-                terminals: false,
+                hidden: task.hidden,
+                terminals: task.capture_terminals,
                 say: strings::for_language(task.lang),
             };
             let side = task.screenshot_max_side;
@@ -458,7 +490,8 @@ fn steps_until_the_end(
                 calls += 1;
                 seen = texts(&snapshot);
                 let mut said = notes.clone();
-                said.extend(retry_note.take());
+                // What it quotes comes from the window.
+                said.extend(retry_note.take().map(|n| brain::as_data(&n)));
                 let (step, then) = match &picture {
                     Some(png) => {
                         let step = brain.step_from_screenshot(
@@ -505,6 +538,15 @@ fn steps_until_the_end(
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
+        if step.action == "look" {
+            if looked || picture.is_some() || task.teach {
+                return Ok(Ending::Stopped(say.not_seen.into()));
+            }
+            queue.clear();
+            (wants_picture, looked) = (true, true);
+            continue;
+        }
+        looked &= picture.is_some();
         let planned = match step.point {
             Some(_) if step.action == "click" => plan_spot(&step, &window.rect),
             _ => plan(&step, &snapshot.elements, &others),
@@ -535,14 +577,15 @@ fn steps_until_the_end(
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // A hand on the mouse while the request was shown is not taking over: that is
-            // measured from here, as it was when the run began after it.
-            watch_again(flags, gate);
+            // A hand that moved the mouse while the request was shown is not taking over.
+            gate.forgive_moves(flags);
         }
         // While the model thought: they are heard, and the window read again, before acting.
         if interrupted(flags, task.teach, &mut queue) {
             continue;
         }
+        // From here a key or a click of the user's stops the step.
+        let mut began = input::activity();
         let planned = match planned {
             Ok(p) => p,
             // A step planned ahead no longer fits the window: ask the model again.
@@ -571,6 +614,11 @@ fn steps_until_the_end(
             }
             Err(why) => return Ok(Ending::Stopped(why)),
         };
+        // Code and files of the computer are never written as an address.
+        let address = typed_text(&planned).and_then(|t| check_address(t, task.request));
+        if address == Some(Address::Forbidden) {
+            return Ok(Ending::Stopped(say.bad_address.into()));
+        }
         if keys_for_a_password(&planned, steps) {
             return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
         }
@@ -623,7 +671,18 @@ fn steps_until_the_end(
         };
         let used = key_uses(&planned, field.as_ref(), &snapshot);
         let in_text = || focus_is_text(&window, &|w| blocked(w).is_some());
-        let risk = risky(&planned, field.as_ref(), &in_text).or_else(|| match &planned {
+        // Enter runs a search only in the search box just typed into, with the keyboard still
+        // in it. Not knowing is a risk.
+        let searched = match &planned {
+            Planned::Press { shortcut, .. } if shortcut.key == VK_RETURN => typed_into
+                .clone()
+                .filter(|f| has_the_keyboard(f, &window, blocked)),
+            _ => None,
+        };
+        let enter =
+            matches!(&planned, Planned::Press { shortcut, .. } if shortcut.key == VK_RETURN);
+        let judged = if enter { &searched } else { &field };
+        let risk = risky(&planned, judged.as_ref(), &in_text).or_else(|| match &planned {
             Planned::Press { shortcut, .. }
                 if used.is_some() || blind_space(shortcut, field.as_ref(), steps) =>
             {
@@ -631,15 +690,19 @@ fn steps_until_the_end(
             }
             _ => None,
         });
+        // Pasting what was never seen is left to the user, unless they asked for it.
+        let risk = risk.or_else(|| pastes(&planned).filter(|_| !asks_to_paste(task.request)));
         let send = is_send(&planned) || used.is_some_and(|e| sends(what_it_does(e)));
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
         // A send asked about by voice that nobody answered: a word after Shift still answers it.
         let mut unanswered_send = false;
+        // A click chosen from a screenshot is never done on a word: only by the user's click.
         if !task.teach
             && risk.is_some()
             && send
+            && !matches!(planned, Planned::ClickAt { .. })
             && let Some(ask) = task.ask
         {
             let message = last_typed
@@ -684,6 +747,58 @@ fn steps_until_the_end(
             None
         };
         let left_to_user = lesson.or(risk.filter(|_| !said_yes));
+        // Without the watch on Esc and on the user's clicks nothing more is done.
+        if !gate.alive() {
+            return Ok(Ending::Stopped(say.cannot_watch.into()));
+        }
+        // What Wayfinder does itself, once the user has allowed it with a click.
+        if left_to_user.is_none() && !task.teach {
+            let question = if let Some(Address::Unasked(dest)) = &address {
+                let rect = match &planned {
+                    Planned::Use { element, .. } => Some(element.rect),
+                    _ => crate::uia::focused_element(&window, &|w| blocked(w).is_some())
+                        .map(|f| f.rect),
+                };
+                Some((
+                    rect,
+                    say.confirm_address.replace("{dest}", &short(dest, 80)),
+                ))
+            } else if let Planned::Drag { from, .. } = &planned
+                && is_file(from)
+            {
+                Some((
+                    Some(from.rect),
+                    say.confirm_drag.replace("{name}", &from.name),
+                ))
+            } else {
+                None
+            };
+            if let Some((rect, question)) = question {
+                let Some(rect) = rect.filter(|r| !r.is_empty()) else {
+                    return Ok(Ending::Stopped(say.not_confirmed.into()));
+                };
+                show(Status::Confirm, &question, anchor);
+                info!("waiting for the user to allow: {}", planned.for_log());
+                gate.expect(window.hwnd, 0);
+                match gate.confirm(flags, Some(rect), None) {
+                    Confirmation::Done => began = input::activity(),
+                    Confirmation::Talk => {
+                        queue.clear();
+                        continue;
+                    }
+                    _ if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
+                    Confirmation::TimedOut => {
+                        return Ok(Ending::Stopped(say.not_confirmed_in_time.into()));
+                    }
+                    Confirmation::No => return Ok(Ending::Stopped(say.not_confirmed.into())),
+                }
+            }
+        }
+        let stopped = || {
+            flags.cancel.load(Ordering::Relaxed)
+                || flags.interject.load(Ordering::Relaxed)
+                || (!task.teach && flags.paused.load(Ordering::Relaxed))
+        };
         let by_user = if let Some((rect, key)) = left_to_user {
             if lesson.is_some() {
                 let turn = match key {
@@ -713,6 +828,7 @@ fn steps_until_the_end(
                 show(Status::Confirm, &format!("{progress} — {what}"), anchor);
                 info!("risky step left to the user: {}", planned.for_log());
             }
+            gate.expect(window.hwnd, modifiers_of(&planned));
             match gate.confirm(flags, rect, key) {
                 Confirmation::Done => {
                     show(Status::Thinking, &thinking, anchor);
@@ -729,7 +845,10 @@ fn steps_until_the_end(
                         Some(Some(true)) => {
                             info!("the user said yes, the second time");
                             show(Status::Acting, &progress, anchor);
-                            if let Err(e) = carry_out(&planned, &window, blocked) {
+                            let spoken_at = input::activity();
+                            if let Err(e) = input::during_step(spoken_at, &stopped, || {
+                                carry_out(&planned, &window, blocked, None)
+                            }) {
                                 info!("the step failed: {}", why_for_log(&e));
                                 return Ok(Ending::Stopped(format!("{e:#}")));
                             }
@@ -789,7 +908,13 @@ fn steps_until_the_end(
             }
             if let Planned::Open { app } = &planned {
                 match open_app(app, task.request, &window, flags, blocked, say) {
-                    Ok(front) => opened = Some(front),
+                    Ok((front, the_one)) => {
+                        // Steps planned for another window are not done in this one.
+                        if !the_one {
+                            queue.clear();
+                        }
+                        opened = Some(front);
+                    }
                     Err(why) => {
                         info!("the app did not open: {}", logged::unquoted(&why));
                         return Ok(Ending::Stopped(why));
@@ -800,7 +925,24 @@ fn steps_until_the_end(
                     Ok(front) => opened = Some(front),
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
-            } else if let Err(e) = carry_out(&planned, &window, blocked) {
+            } else if let Err(e) = input::during_step(began, &stopped, || {
+                carry_out(&planned, &window, blocked, searched.as_ref())
+            }) {
+                // The user's hands are on it: the task waits for them.
+                if e.is::<input::TookOver>() {
+                    if flags.cancel.load(Ordering::Relaxed) {
+                        return Ok(Ending::Cancelled);
+                    }
+                    info!("the user took over in the middle of a step: paused");
+                    flags.paused.store(true, Ordering::Relaxed);
+                    retry_note = Some(
+                        "The user took over while your last step was being done: it may be only \
+                         partly done. Look at the window as it is now."
+                            .into(),
+                    );
+                    queue.clear();
+                    continue;
+                }
                 // The window changed between reading it and using it, or the step cannot be
                 // done that way: read it again and ask the model for another.
                 if misses < MISS_LIMIT
@@ -822,6 +964,7 @@ fn steps_until_the_end(
             Planned::Use {
                 action, element, ..
             } if writes(action) => Some(element.clone()),
+            Planned::Keys { .. } => crate::uia::focused_element(&window, &|w| blocked(w).is_some()),
             _ => None,
         };
         match &planned {
@@ -1318,7 +1461,8 @@ impl Planned {
 /// control, what is typed and what it says (see `logged`).
 fn step_for_log(step: &Step) -> String {
     const ACTIONS: &[&str] = &[
-        "click", "type", "add", "keys", "press", "scroll", "drag", "open", "switch", "done", "stop",
+        "click", "type", "add", "keys", "press", "scroll", "drag", "open", "switch", "look",
+        "done", "stop",
     ];
     let mut out = match ACTIONS.iter().find(|a| **a == step.action) {
         Some(action) => action.to_string(),
@@ -1548,15 +1692,20 @@ fn risky(
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_control(element) => Some((Some(element.rect), None)),
-        Planned::ClickAt { label, within, .. } if is_risky_label(label) => {
-            Some((Some(*within), None))
-        }
+        // A click chosen from a screenshot: what it does is told only by the model's own words,
+        // so it always waits for the user.
+        Planned::ClickAt { within, .. } => Some((Some(*within), None)),
         // Enter in a search box runs the search: nothing is sent. The field is the one typed
         // into by name or, after keystrokes, the one with the focus.
         Planned::Press { shortcut, .. }
             if shortcut.key == VK_RETURN
                 && shortcut.modifiers.is_empty()
-                && typed_into.is_some_and(|f| is_search_field(f.kind, &f.name)) =>
+                && typed_into.is_some_and(|f| {
+                    // A combo box that does not say it searches may be a plain drop-down, where
+                    // Enter presses the dialog's default button.
+                    is_search_field(f.kind, &f.name)
+                        && (f.kind != "combobox" || is_search_field("edit", &f.name))
+                }) =>
         {
             None
         }
@@ -1778,6 +1927,8 @@ pub fn is_risky_shortcut(shortcut: &Shortcut) -> bool {
     let (ctrl, alt) = (shortcut.has(VK_CONTROL), shortcut.has(VK_MENU));
     shortcut.key == VK_RETURN
         || shortcut.key == VK_DELETE
+        // Ctrl+Alt is the desktop's own: window manager bindings run commands.
+        || (ctrl && alt)
         || ((alt || ctrl) && shortcut.key == Key(0x73))
         || (alt && letter(b'S'))
         // In a terminal Ctrl+J, Ctrl+M and Ctrl+O run the line, as Enter does.
@@ -1798,7 +1949,10 @@ fn key_uses<'a>(
     };
     let button = |e: &UiElement| matches!(e.kind, "button" | "splitbutton" | "link" | "menuitem");
     if shortcut.key == VK_SPACE {
-        return focused.filter(|e| button(e) && is_risky_control(e));
+        // Space also ticks a box.
+        return focused.filter(|e| {
+            (button(e) || matches!(e.kind, "checkbox" | "radiobutton")) && is_risky_control(e)
+        });
     }
     let letter = u8::try_from(shortcut.key.0)
         .ok()
@@ -1840,30 +1994,23 @@ fn open_app(
     flags: &Flags,
     blocked: Blocked,
     say: &Strings,
-) -> Result<ForegroundWindow, String> {
-    // Settings opens on the page asked for ("configuración de Bluetooth"): no clicking there.
-    let page = apps::is_settings(app)
-        .then(|| apps::settings_page(app).or_else(|| apps::settings_page(request)))
-        .flatten();
-    let found = if apps::is_settings(app) {
-        apps::App::settings(page)
-    } else {
-        apps::find(app)
-            .map_err(|e| format!("{e:#}"))?
-            .ok_or_else(|| say.app_not_found.replace("{app}", app))?
-    };
-    if let Some(page) = page {
-        info!("Settings, on {page}");
+) -> Result<(ForegroundWindow, bool), String> {
+    let found = apps::find(app)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| say.app_not_found.replace("{app}", app))?;
+    // "Shut Down", "Log Out", an uninstaller: some desktops list them as apps.
+    if is_risky_name(&found.name) {
+        return Err(say.app_risky.replace("{app}", &found.name));
     }
     let open_now = crate::uia::open_windows(64);
-    if page.is_none() && !asks_for_a_new_one(request) {
+    if !asks_for_a_new_one(request) {
         if is_window_of(&found.name, from) {
             info!("\"{}\" is already in front", found.name);
-            return Ok(from.clone());
+            return Ok((from.clone(), true));
         }
         if let Some(open) = open_now.iter().find(|w| is_window_of(&found.name, w)) {
             info!("\"{}\" is already open: switching to it", found.name);
-            return switch_to(open, blocked, say);
+            return switch_to(open, blocked, say).map(|w| (w, true));
         }
     }
     let before: Vec<isize> = open_now.iter().map(|w| w.hwnd).collect();
@@ -1874,32 +2021,23 @@ fn open_app(
     while since.elapsed() < APP_START {
         // Cancelled: the next step sees it and ends the run.
         if flags.cancel.load(Ordering::Relaxed) {
-            return Ok(from.clone());
+            return Ok((from.clone(), false));
         }
+        // Another window that was already there is not the app: it is waited past. A new one
+        // under another name may be it, but nothing planned is done in it.
         if let Ok(front) = crate::uia::foreground_window()
             && front.hwnd != from.hwnd
         {
-            return match blocked(&front) {
-                Some(why) => Err(why),
-                None => Ok(front),
-            };
+            let the_one = is_window_of(&found.name, &front);
+            if adopts(the_one, front.hwnd, &before) {
+                return match blocked(&front) {
+                    Some(why) => Err(why),
+                    None => Ok((front, the_one)),
+                };
+            }
         }
-        // Still behind: find the window it opened and bring it forward (once each). A Settings
-        // page opens in the Settings window already open, which is not new.
-        let reused = || {
-            page.and_then(|_| {
-                open_now
-                    .iter()
-                    .find(|w| {
-                        matches!(
-                            apps::plain(&w.title).as_str(),
-                            "settings" | "configuracion" | "ajustes"
-                        )
-                    })
-                    .cloned()
-            })
-        };
-        if let Some(new) = new_window_of(&found.name, &before).or_else(reused)
+        // Still behind: find the window it opened and bring it forward (once each).
+        if let Some(new) = new_window_of(&found.name, &before)
             && brought != Some(new.hwnd)
         {
             brought = Some(new.hwnd);
@@ -2219,6 +2357,35 @@ const RISKY_WORDS: &[&str] = &[
     "restart",
     "logout",
     "signout",
+    "share",
+    "save",
+    "execute",
+    "run",
+    "merge",
+    "subscribe",
+    "unsubscribe",
+    "book",
+    "reserve",
+    "revoke",
+    "compartir",
+    "comparte",
+    "comparta",
+    "guardar",
+    "guarda",
+    "guarde",
+    "ejecutar",
+    "ejecuta",
+    "ejecute",
+    "fusionar",
+    "fusiona",
+    "suscribir",
+    "suscribe",
+    "suscribirse",
+    "suscribete",
+    "reservar",
+    "reserva",
+    "revocar",
+    "revoca",
     "enviar",
     "envia",
     "envie",
@@ -2356,86 +2523,6 @@ fn is_risky_drag(name: &str) -> bool {
         })
 }
 
-/// Whether a click chosen from a screenshot waits for the user's own click. Its label comes from
-/// the model, not from the app, so more words count than for a listed control: anything that
-/// deletes, recycles, modifies, runs, sends, confirms, finishes or saves, besides
-/// `is_risky_name`'s and the places a drop deletes. Anything else is clicked at once, after the
-/// step says what it clicks.
-pub fn is_risky_label(label: &str) -> bool {
-    let plain = apps::plain(label);
-    is_risky_drag(label)
-        || plain
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| RISKY_LABEL_WORDS.contains(&word))
-}
-
-/// The words `is_risky_label` adds to `RISKY_WORDS`.
-const RISKY_LABEL_WORDS: &[&str] = &[
-    // Delete, recycle.
-    "recycle",
-    "trash",
-    "reciclar",
-    "recicla",
-    // Modify.
-    "modify",
-    "edit",
-    "change",
-    "rename",
-    "move",
-    "modificar",
-    "modifica",
-    "editar",
-    "edita",
-    "cambiar",
-    "cambia",
-    "renombrar",
-    "renombra",
-    "mover",
-    "mueve",
-    // Run.
-    "run",
-    "execute",
-    "launch",
-    "ejecutar",
-    "ejecuta",
-    "lanzar",
-    // Send.
-    "reply",
-    "responder",
-    "responde",
-    "share",
-    "compartir",
-    "comparte",
-    "upload",
-    "publica",
-    // Confirm.
-    "apply",
-    "aplicar",
-    // Finish.
-    "finish",
-    "end",
-    "done",
-    "complete",
-    "finalizar",
-    "finaliza",
-    "terminar",
-    "termina",
-    "completar",
-    "completa",
-    "listo",
-    // Save.
-    "save",
-    "guardar",
-    "guarda",
-    // Leave, block.
-    "quit",
-    "exit",
-    "salir",
-    "block",
-    "bloquear",
-    "bloquea",
-];
-
 pub fn is_risky_name(name: &str) -> bool {
     let plain: String = name
         .to_lowercase()
@@ -2458,13 +2545,27 @@ pub fn is_risky_name(name: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has = |some: &[&str]| words.iter().any(|w| some.contains(w));
-    has(RISKY_WORDS)
+    words.iter().any(|w| is_risky_word(w))
         || matches!(words[..], [only] if RISKY_ALONE.contains(&only))
         || RISKY_TOGETHER.iter().any(|(does, what)| has(does) && has(what))
         // "Sign", "Adopt and sign", but not "Sign in" or "Sign up".
         || words.iter().enumerate().any(|(i, w)| {
             matches!(*w, "sign" | "esign")
                 && !matches!(words.get(i + 1), Some(&("in" | "up" | "on" | "language")))
+        })
+}
+
+/// A risky word, also with the pronouns Spanish joins to a verb ("eliminarlo", "enviársela",
+/// accents already taken off).
+fn is_risky_word(word: &str) -> bool {
+    const PRONOUNS: &[&str] = &[
+        "melo", "mela", "selo", "sela", "selos", "selas", "telo", "tela", "los", "las", "les",
+        "nos", "lo", "la", "le", "me", "te", "se",
+    ];
+    RISKY_WORDS.contains(&word)
+        || PRONOUNS.iter().any(|p| {
+            word.strip_suffix(p)
+                .is_some_and(|stem| stem.len() >= 4 && RISKY_WORDS.contains(&stem))
         })
 }
 
@@ -2485,7 +2586,27 @@ fn says_nothing(name: &str) -> bool {
         || matches!(name.trim().to_lowercase().as_str(), "button" | "botón")
 }
 
-fn carry_out(planned: &Planned, window: &ForegroundWindow, blocked: Blocked) -> Result<()> {
+fn carry_out(
+    planned: &Planned,
+    window: &ForegroundWindow,
+    blocked: Blocked,
+    searched: Option<&UiElement>,
+) -> Result<()> {
+    // The window and what is used in it are looked at again, right before using them.
+    match planned {
+        Planned::Use { element, .. } => screen::revalidate(window, Some(element), blocked)?,
+        Planned::Scroll { element, .. } => {
+            screen::revalidate(window, element.as_ref(), blocked)?;
+        }
+        Planned::Drag { from, to } => {
+            screen::revalidate(window, Some(from), blocked)?;
+            screen::revalidate(window, Some(to), blocked)?;
+        }
+        Planned::Press { .. } | Planned::Keys { .. } | Planned::ClickAt { .. } => {
+            screen::revalidate(window, None, blocked)?;
+        }
+        Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
+    }
     match planned {
         Planned::Use {
             action,
@@ -2499,7 +2620,17 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow, blocked: Blocked) -> 
             };
             info!("{used} on {}", element.kind);
         }
-        Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
+        Planned::Press { key, shortcut } => {
+            // Looked at once more right before Enter.
+            if let Some(field) = searched
+                && !has_the_keyboard(field, window, blocked)
+            {
+                return Err(anyhow::Error::new(act::Refused(
+                    "the keyboard left the search box".into(),
+                )));
+            }
+            screen::press(window, key, shortcut, blocked)?;
+        }
         Planned::Keys { text } => {
             screen::keys(window, text, blocked)?;
             info!("typed {} characters on the keyboard", text.chars().count());
@@ -2516,6 +2647,143 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow, blocked: Blocked) -> 
         Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
     }
     Ok(())
+}
+
+/// Whether a window that came to the front while an app opened is gone on in: the app's own, or
+/// one that was not there before.
+fn adopts(the_one: bool, front: isize, before: &[isize]) -> bool {
+    the_one || !before.contains(&front)
+}
+
+/// Whether the control with the keyboard is `field`.
+fn has_the_keyboard(field: &UiElement, window: &ForegroundWindow, blocked: Blocked) -> bool {
+    crate::uia::focused_element(window, &|w| blocked(w).is_some())
+        .is_some_and(|now| same_field(field, &now))
+}
+
+/// The same field: its kind, its name and its place.
+fn same_field(was: &UiElement, now: &UiElement) -> bool {
+    let (a, b) = (was.rect.center(), now.rect.center());
+    was.kind == now.kind
+        && (was.name == now.name || was.whole_name() == now.whole_name())
+        && (a.0 - b.0).abs() <= 4
+        && (a.1 - b.1).abs() <= 4
+}
+
+/// What a step writes.
+fn typed_text(planned: &Planned) -> Option<&str> {
+    match planned {
+        Planned::Use { action, text, .. } if writes(action) => Some(text),
+        Planned::Keys { text } => Some(text),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Address {
+    /// It runs code or opens a file of the computer.
+    Forbidden,
+    /// It goes somewhere the user did not say, letter for letter.
+    Unasked(String),
+}
+
+/// Whether what is about to be written is an address (a URL, a domain, a scheme).
+fn check_address(text: &str, request: &str) -> Option<Address> {
+    const NEVER: &[&str] = &["javascript:", "data:", "file:", "vbscript:"];
+    let trim = |w: &str| {
+        w.trim_matches(|c: char| ",.;:!?()[]{}<>\"'«»¿¡".contains(c))
+            .to_lowercase()
+    };
+    // A browser drops the tabs and line breaks inside a scheme.
+    let joined: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_lowercase();
+    let forbidden = |w: &str| NEVER.iter().any(|s| w.len() > s.len() && w.starts_with(s));
+    let words = || text.split_whitespace().map(trim);
+    if forbidden(&joined) || words().any(|w| forbidden(&w)) {
+        return Some(Address::Forbidden);
+    }
+    let asked: HashSet<String> = request.split_whitespace().map(trim).collect();
+    words()
+        .find(|w| is_address(w) && !asked.contains(w))
+        .map(Address::Unasked)
+}
+
+/// `https://…`, `www.…`, `mailto:…`, or a host with a domain (also in an e-mail address).
+fn is_address(word: &str) -> bool {
+    if word.contains("://") || word.starts_with("www.") || word.starts_with("mailto:") {
+        return true;
+    }
+    let host = word.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    let named = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+    let numbers = labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok());
+    numbers
+        || (labels.len() >= 2
+            && labels.iter().all(named)
+            && labels
+                .last()
+                .is_some_and(|l| l.chars().count() >= 2 && l.chars().all(char::is_alphabetic)))
+}
+
+/// A step that pastes: the shortcut, or a Paste control.
+fn pastes(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
+    match planned {
+        Planned::Press { shortcut, .. }
+            if (shortcut.has(VK_CONTROL) && shortcut.key == Key(u16::from(b'V')))
+                || (shortcut.has(VK_SHIFT) && shortcut.key == act::VK_INSERT) =>
+        {
+            Some((None, Some(shortcut.key.0)))
+        }
+        Planned::Use {
+            action, element, ..
+        } if action == "click" && says_paste(what_it_does(element)) => {
+            Some((Some(element.rect), None))
+        }
+        _ => None,
+    }
+}
+
+fn says_paste(text: &str) -> bool {
+    apps::plain(text).split_whitespace().any(|w| {
+        matches!(
+            w,
+            "paste" | "pega" | "pegar" | "pegalo" | "pegala" | "pegue" | "pegado"
+        )
+    })
+}
+
+fn asks_to_paste(request: &str) -> bool {
+    says_paste(request)
+}
+
+/// Whether what is dragged may be a file: an item of a list or a tree, or named as one.
+fn is_file(element: &UiElement) -> bool {
+    matches!(element.kind, "listitem" | "treeitem" | "dataitem")
+        || element.name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+/// The modifiers of a step's key, as hotkeys count them.
+fn modifiers_of(planned: &Planned) -> u32 {
+    let Planned::Press { shortcut, .. } = planned else {
+        return 0;
+    };
+    [
+        (VK_CONTROL, MOD_CONTROL),
+        (VK_MENU, MOD_ALT),
+        (VK_SHIFT, MOD_SHIFT),
+    ]
+    .iter()
+    .filter(|(key, _)| shortcut.has(*key))
+    .fold(0, |all, (_, flag)| all | flag)
 }
 
 /// Words on a control that undo the step before it (a wrong menu, closed again).
@@ -2888,10 +3156,14 @@ mod tests {
             }
         }
         impl Gate for Hook {
-            fn watch(&self, on: bool) {
+            fn watch(&self, on: bool) -> bool {
                 if on {
                     self.0.store(false, Ordering::Relaxed);
                 }
+                true
+            }
+            fn alive(&self) -> bool {
+                true
             }
             fn confirm(&self, _: &Flags, _: Option<Rect>, _: Option<u16>) -> Confirmation {
                 Confirmation::No
@@ -3038,8 +3310,6 @@ mod tests {
             // They only open something.
             "Reply",
             "Responder a todos",
-            "Share",
-            "Compartir",
             "Trash",
             "Papelera",
             "Sign in",
@@ -3456,6 +3726,121 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_binding_and_a_plain_drop_downs_enter_wait_for_the_user() {
+        let press = |key: &str| plan(&step("press", None, key), &[], &[]).unwrap();
+        for key in ["ctrl+alt+t", "ctrl+j", "ctrl+m", "ctrl+o"] {
+            assert!(risky(&press(key), None).is_some(), "{key}");
+        }
+        let plain = element(0, "combobox", "Country");
+        assert!(risky(&press("Enter"), Some(&plain)).is_some());
+        let search = element(0, "combobox", "Search");
+        assert!(risky(&press("Enter"), Some(&search)).is_none());
+    }
+
+    #[test]
+    fn an_address_the_user_did_not_say_waits_and_code_is_never_written() {
+        for text in [
+            "javascript:alert(1)",
+            "JaVa\tScript:alert(1)",
+            "data:text/html,<b>",
+            "file:///etc/passwd",
+            "abre file:/home",
+        ] {
+            assert_eq!(
+                check_address(text, text),
+                Some(Address::Forbidden),
+                "{text}"
+            );
+        }
+        for (text, dest) in [
+            ("https://evil.example/x", "https://evil.example/x"),
+            ("evil-bank.com", "evil-bank.com"),
+            ("escribe a ana@example.net.", "ana@example.net"),
+            ("www.algo", "www.algo"),
+            ("10.0.0.7", "10.0.0.7"),
+        ] {
+            assert_eq!(
+                check_address(text, "entra a youtube.com"),
+                Some(Address::Unasked(dest.into())),
+                "{text}"
+            );
+        }
+        assert_eq!(check_address("youtube.com", "entra a YouTube.com."), None);
+        assert!(check_address("youtube.com", "entra a notyoutube.com").is_some());
+        for text in [
+            "hola, ¿qué tal?",
+            "Here is the data: 5",
+            "3.14",
+            "e.g. this",
+        ] {
+            assert_eq!(check_address(text, "escribe"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn pasting_dragging_files_and_pronouns_wait_for_the_user() {
+        let list = [
+            element(1, "menuitem", "Pegar"),
+            element(2, "button", "Seven"),
+        ];
+        let press = |key: &str| plan(&step("press", None, key), &list, &[]).unwrap();
+        for key in ["ctrl+v", "ctrl+shift+v", "shift+insert"] {
+            assert!(pastes(&press(key)).is_some(), "{key}");
+        }
+        assert!(pastes(&press("ctrl+c")).is_none());
+        let mut on_paste = step("click", None, "");
+        on_paste.name = Some("Pegar".into());
+        assert!(pastes(&plan(&on_paste, &list, &[]).unwrap()).is_some());
+        assert!(asks_to_paste("pégalo en el campo") && !asks_to_paste("escribe hola"));
+        assert!(is_file(&element(0, "listitem", "a")));
+        assert!(is_file(&element(0, "text", "informe.pdf")));
+        assert!(!is_file(&element(0, "button", "Seven")));
+        for name in [
+            "Eliminarlo",
+            "Envíalo",
+            "Enviárselo",
+            "Compartir",
+            "Guardar",
+            "Ejecutar",
+            "Merge pull request",
+            "Suscribirse",
+            "Reservar",
+            "Revocar acceso",
+            "Share",
+            "Save as",
+            "Run",
+            "Subscribe",
+            "Book now",
+            "Revoke",
+        ] {
+            assert!(is_risky_name(name), "{name}");
+        }
+        for name in ["Siguiente", "Ojos", "Abrir", "Hola"] {
+            assert!(!is_risky_name(name), "{name}");
+        }
+        assert_eq!(modifiers_of(&press("ctrl+v")), MOD_CONTROL);
+    }
+
+    #[test]
+    fn a_window_that_was_already_there_is_not_taken_for_the_app_opened() {
+        assert!(!adopts(false, 5, &[4, 5]));
+        assert!(adopts(true, 5, &[4, 5]));
+        assert!(adopts(false, 6, &[4, 5]));
+    }
+
+    #[test]
+    fn a_search_box_is_the_same_field_only_where_it_was() {
+        let was = element(1, "edit", "Search");
+        assert!(same_field(&was, &element(0, "edit", "Search")));
+        assert!(!same_field(&was, &element(0, "edit", "Message")));
+        assert!(!same_field(&was, &element(0, "button", "Search")));
+        let mut moved = element(0, "edit", "Search");
+        moved.rect.top += 100;
+        moved.rect.bottom += 100;
+        assert!(!same_field(&was, &moved));
+    }
+
+    #[test]
     fn enter_and_risky_clicks_are_left_to_the_user() {
         let list = vec![element(3, "button", "Send"), element(1, "button", "Seven")];
         assert!(
@@ -3602,8 +3987,11 @@ mod tests {
             used("space", Some(&snapshot.elements[1]), &snapshot),
             dont_save
         );
-        assert_eq!(used("space", Some(&snapshot.elements[0]), &snapshot), None);
+        assert_eq!(used("space", Some(&snapshot.elements[2]), &snapshot), None);
         assert_eq!(used("space", None, &snapshot), None);
+        // A box is ticked with Space too.
+        let shared = element(9, "checkbox", "Compartir con todos");
+        assert!(used("space", Some(&shared), &snapshot).is_some());
         // With a menu bar the letter opens a menu; Alt+S sends all the same.
         snapshot.elements.push(element(5, "menubar", ""));
         assert_eq!(used("alt+n", None, &snapshot), None);
@@ -3769,59 +4157,6 @@ mod tests {
     }
 
     #[test]
-    fn a_click_from_a_screenshot_waits_only_when_its_label_is_risky() {
-        for label in [
-            "Delete",
-            "Eliminar",
-            "Move to Recycle Bin",
-            "trash can icon",
-            "Papelera",
-            "Edit",
-            "Modificar perfil",
-            "Rename",
-            "Run",
-            "Ejecutar",
-            "Send",
-            "Enviar mensaje",
-            "Confirm",
-            "Confirmar compra",
-            "OK",
-            "Finish",
-            "Finalizar",
-            "Terminar partida",
-            "End call",
-            "Done",
-            "Listo",
-            "Save",
-            "Guardar",
-            "Save as…",
-            "Apply",
-            "Quit",
-            "Salir",
-        ] {
-            assert!(is_risky_label(label), "{label} should wait");
-        }
-        for label in [
-            "Play",
-            "Reproducir",
-            "Settings",
-            "Configuración",
-            "Next level",
-            "Siguiente",
-            "Search",
-            "Inventory",
-            "Menú",
-            "Map",
-            "New game",
-            "Back",
-            "Atrás",
-            "Zoom in",
-        ] {
-            assert!(!is_risky_label(label), "{label} should not wait");
-        }
-    }
-
-    #[test]
     fn a_spot_in_the_screenshot_is_clicked_on_screen() {
         let window = Rect {
             left: 100,
@@ -3847,12 +4182,12 @@ mod tests {
             }
         );
         assert_eq!(planned.line(), "click \"Map\" in the screenshot");
-        // Harmless: done at once.
-        assert_eq!(risky(&planned, None), None);
+        // Whatever the model says is there, only the user's click does it.
+        assert_eq!(risky(&planned, None), Some((Some(window), None)));
         // Past the edge: the window's edge.
         let edge = plan_spot(&click(Some("Close"), Some([1000, 1000])), &window).unwrap();
         assert_eq!(edge.target().map(|r| r.center()), Some((1100, 550)));
-        // Risky: left to the user's own click in the window; a send is read back first.
+        // A send too.
         let send = plan_spot(&click(Some("Send"), Some([900, 900])), &window).unwrap();
         let (rect, key) = risky(&send, None).expect("a send waits");
         assert_eq!(key, None);

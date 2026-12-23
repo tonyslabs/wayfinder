@@ -1,4 +1,4 @@
-//! The resident app: an icon in the tray and a global hotkey.
+//! The resident app: a global hotkey, and no icon in the tray yet (phase 5b).
 //!
 //! Two threads:
 //! - **main**: takes what happens (the tray icon and its menu, the hotkey and, only while a
@@ -10,19 +10,20 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::agent::{Confirmation, Gate};
+use crate::agent::Gate;
 use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
+use crate::gate::{self, Signal, TaskGate};
 use crate::overlay::{self, Overlay, Remote};
 use crate::platform::input::{self, KeyPress, Mouse, MouseKind};
 use crate::platform::shell::{self, Item, Notice, SessionChange, Tell, Tray};
 use crate::platform::{process, shell::Instance};
 use crate::strings::{self, Strings};
-use crate::uia::{self, ForegroundWindow, Rect};
+use crate::uia::{self, ForegroundWindow};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Phase};
 use crate::{act, autostart, icon, logged, tts, wake};
 use anyhow::{Result, bail};
@@ -31,8 +32,6 @@ use log::{error, info, warn};
 /// What the main thread is told.
 enum Event {
     Shell(Notice),
-    /// Watch the user's input for "do it", or stop.
-    Gate(bool),
     /// The user took over during "do it".
     Pause,
     /// The user's answer to a risky step (1 yes, 2 no).
@@ -72,13 +71,6 @@ const SHIFT_HOLD: Duration = Duration::from_millis(450);
 const VOICE_CHECK: Duration = Duration::from_millis(250);
 const DO_HOTKEY_ID: i32 = 2;
 
-/// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
-/// action on a risky step.
-const GATE_OFF: u8 = 0;
-const GATE_RUN: u8 = 1;
-const GATE_CONFIRM: u8 = 2;
-/// A physical mouse movement farther than this from where the run started pauses it.
-const TAKE_OVER_PIXELS: i64 = 100;
 const HOTKEY_ID: i32 = 1;
 
 const ID_CONFIG: usize = 2;
@@ -106,28 +98,13 @@ const ID_CAPTION_SIZE: usize = 50;
 /// The main thread's queue, for the worker and the hooks.
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
-static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
-static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
+/// The Esc key as the watch on the keyboard sees it.
+static ESC: Mutex<Esc> = Mutex::new(Esc::NEW);
 /// The name or a hotkey while a request was being thought about: once it is cut short, a new one
 /// starts, with the sound from then on. 0: none; else its mode (see `listen_again`).
 static RELISTEN: AtomicU8 = AtomicU8::new(0);
 const RELISTEN_TEACH: u8 = 1;
 const RELISTEN_DO: u8 = 2;
-/// Shift is down, alone so far (no other key since it went down), and since when.
-static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
-static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
-static SHIFT_SINCE: AtomicU32 = AtomicU32::new(0);
-/// Shift is being held to talk (push to talk).
-static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
-/// A tap, not a hold: Shift up within this many milliseconds.
-const SHIFT_TAP_MS: u32 = 700;
-static ORIGIN_X: AtomicI32 = AtomicI32::new(0);
-static ORIGIN_Y: AtomicI32 = AtomicI32::new(0);
-/// The risky step's control, which the user's own click confirms; no rectangle: a key confirms.
-static CONFIRM_HAS_RECT: AtomicBool = AtomicBool::new(false);
-static CONFIRM_RECT: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
-static CONFIRM_KEY: AtomicU32 = AtomicU32::new(0);
-
 enum Job {
     Ask(Box<ForegroundWindow>, Mode),
     /// The user's physical click after an answer.
@@ -153,13 +130,9 @@ static WAKE_ERROR: Mutex<String> = Mutex::new(String::new());
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    /// The keyboard watch calls on the thread that set it, this one.
-    static ESC: Cell<Esc> = const { Cell::new(Esc::NEW) };
     static LOCK: Cell<Lock> = const { Cell::new(Lock { locked: false, listened: false }) };
     static TIMERS: Cell<[Option<Instant>; 3]> = const { Cell::new([None; 3]) };
-    static KEYS: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
     static CLICKS: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
-    static GATE_MOUSE: RefCell<Option<input::Hook>> = const { RefCell::new(None) };
 }
 
 /// Whether the PC is locked. Nobody is in front of it then: a voice in the room must not have
@@ -282,10 +255,9 @@ fn phase() -> Phase {
 pub fn run(config_path: PathBuf) -> Result<()> {
     // One Wayfinder per user session.
     let Some(_instance): Option<Instance> = shell::claim_instance()? else {
-        // Started again while it runs, as when its shortcut is clicked: open the settings
-        // window, as clicking an app that is already open does.
-        info!("Wayfinder already runs: the settings window opens");
-        return crate::settings_window::run(config_path, None);
+        // There is no settings window to open yet (phase 5b).
+        info!("Wayfinder already runs in this session");
+        return Ok(());
     };
 
     let loaded = Config::load(&config_path);
@@ -294,6 +266,21 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 
     let (events, incoming) = channel();
     let _ = EVENTS.set(events.clone());
+    gate::listen(|signal| {
+        post(match signal {
+            Signal::Pause => Event::Pause,
+            Signal::Confirm(yes) => Event::Confirm(if yes { 1 } else { 2 }),
+            Signal::Interject => Event::Interject,
+            Signal::ShiftDown => Event::ShiftDown,
+            Signal::ShiftUp => Event::ShiftUp,
+        })
+    });
+    gate::set_hotkeys(
+        [&config.hotkey, &config.do_hotkey]
+            .iter()
+            .filter_map(|keys| config::parse_hotkey(keys).ok())
+            .collect(),
+    );
     let tray = std::rc::Rc::new(Tray::create(Box::new(move |notice| {
         let _ = events.send(Event::Shell(notice));
     }))?);
@@ -363,7 +350,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 
     main_loop(&incoming);
     set_hook(false);
-    set_gate_hook(false);
+    TaskGate { on_key }.watch(false);
     if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
         listener.stop();
     }
@@ -428,7 +415,6 @@ fn handle(event: Event) -> bool {
             quit();
             return false;
         }
-        Event::Gate(on) => set_gate_hook(on),
         Event::Pause => {
             if phase() == Phase::Doing {
                 info!("the user took over: paused");
@@ -487,11 +473,7 @@ fn handle(event: Event) -> bool {
 fn on_timer(timer: Timer) {
     match timer {
         Timer::Shift => {
-            if SHIFT_DOWN.load(Ordering::Relaxed)
-                && SHIFT_ALONE.load(Ordering::Relaxed)
-                && phase() == Phase::Doing
-            {
-                SHIFT_HELD.store(true, Ordering::Relaxed);
+            if phase() == Phase::Doing && gate::shift_is_held() {
                 info!("Shift held: listening until it is let go");
                 with_app(|app| app.flags.holding.store(true, Ordering::Relaxed));
                 talk_during_task();
@@ -565,10 +547,7 @@ fn start_request(mode: Mode) -> bool {
     // A click from here on is not about the previous answer.
     watch_clicks(false);
     PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
-    ESC.set(Esc {
-        spent: false,
-        ..ESC.get()
-    });
+    esc().spent = false;
     with_app(|app| {
         app.flags.reset();
         let _ = app.jobs.send(Job::Ask(Box::new(window), mode));
@@ -650,7 +629,7 @@ fn talk_during_task() {
 fn talk_after_pause() {
     info!("listening during the pause: a new request, or \"go on\"");
     tts::stop();
-    remember_origin();
+    gate::remember_origin();
     with_app(|app| {
         app.wake.want_tap();
         app.flags.restart.store(true, Ordering::Relaxed);
@@ -700,7 +679,6 @@ fn on_hotkey(mode: Mode) {
             if paused {
                 talk_after_pause();
             } else {
-                PAUSE_SENT.store(true, Ordering::Relaxed);
                 info!("paused by the hotkey");
                 with_app(|app| {
                     app.flags.paused.store(true, Ordering::Relaxed);
@@ -710,63 +688,8 @@ fn on_hotkey(mode: Mode) {
     }
 }
 
-/// The "do it" gate, as the worker sees it.
-struct AppGate;
-
-impl Gate for AppGate {
-    fn watch(&self, on: bool) {
-        if on {
-            remember_origin();
-            GATE.store(GATE_RUN, Ordering::Relaxed);
-        } else {
-            GATE.store(GATE_OFF, Ordering::Relaxed);
-        }
-        post(Event::Gate(on));
-    }
-
-    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation {
-        flags.confirm.store(0, Ordering::Relaxed);
-        CONFIRM_HAS_RECT.store(rect.is_some(), Ordering::Relaxed);
-        if let Some(r) = rect {
-            for (slot, value) in CONFIRM_RECT.iter().zip([r.left, r.top, r.right, r.bottom]) {
-                slot.store(value, Ordering::Relaxed);
-            }
-        }
-        CONFIRM_KEY.store(u32::from(key.unwrap_or(0)), Ordering::Relaxed);
-        GATE.store(GATE_CONFIRM, Ordering::Relaxed);
-        let since = Instant::now();
-        let answer = loop {
-            match flags.confirm.load(Ordering::Relaxed) {
-                1 => break Confirmation::Done,
-                2 => break Confirmation::No,
-                _ => {}
-            }
-            if flags.cancel.load(Ordering::Relaxed) {
-                break Confirmation::No;
-            }
-            if flags.interject.load(Ordering::Relaxed) {
-                break Confirmation::Talk;
-            }
-            if since.elapsed() > CONFIRM_LIMIT {
-                break Confirmation::TimedOut;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        };
-        remember_origin();
-        GATE.store(GATE_RUN, Ordering::Relaxed);
-        answer
-    }
-}
-
-/// How long a risky step waits for the user.
-pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
-
-/// Where the pointer is now: moving it farther than `TAKE_OVER_PIXELS` from here pauses the run.
-fn remember_origin() {
-    let (x, y) = input::pointer().unwrap_or_default();
-    ORIGIN_X.store(x, Ordering::Relaxed);
-    ORIGIN_Y.store(y, Ordering::Relaxed);
-    PAUSE_SENT.store(false, Ordering::Relaxed);
+fn esc() -> std::sync::MutexGuard<'static, Esc> {
+    ESC.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Puts a watch in place, or takes it away. False when there is none after.
@@ -789,154 +712,9 @@ fn set_watch(
     })
 }
 
-fn set_gate_hook(on: bool) {
-    set_watch(
-        &GATE_MOUSE,
-        on,
-        || input::watch_mouse(gate_mouse),
-        "the mouse will not pause tasks",
-    );
-}
-
 fn post(event: Event) {
     if let Some(events) = EVENTS.get() {
         let _ = events.send(event);
-    }
-}
-
-/// The user taking over: a physical click, wheel, or a real movement of the mouse pauses a task.
-/// On a risky step, the user's own left click on the control confirms it (and goes through to
-/// the app); any other click is a no. Input sent by programs is never seen as the user's.
-fn gate_mouse(mouse: Mouse) {
-    let button = matches!(mouse.kind, MouseKind::LeftDown | MouseKind::OtherDown);
-    if mouse.injected {
-        // Wayfinder's own fallback click moved the pointer: measure the user's moves from there.
-        if mouse.kind == MouseKind::Move {
-            ORIGIN_X.store(mouse.x, Ordering::Relaxed);
-            ORIGIN_Y.store(mouse.y, Ordering::Relaxed);
-        }
-        return;
-    }
-    // Shift held through a click or the wheel was not a tap.
-    let wheel = mouse.kind == MouseKind::Wheel;
-    if button || wheel {
-        SHIFT_ALONE.store(false, Ordering::Relaxed);
-    }
-    match GATE.load(Ordering::Relaxed) {
-        GATE_RUN => {
-            let moved = mouse.kind == MouseKind::Move && {
-                let dx = i64::from(mouse.x - ORIGIN_X.load(Ordering::Relaxed));
-                let dy = i64::from(mouse.y - ORIGIN_Y.load(Ordering::Relaxed));
-                dx * dx + dy * dy > TAKE_OVER_PIXELS * TAKE_OVER_PIXELS
-            };
-            if (button || wheel || moved) && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
-                post(Event::Pause);
-            }
-        }
-        GATE_CONFIRM if button => {
-            let r = &CONFIRM_RECT;
-            let inside = CONFIRM_HAS_RECT.load(Ordering::Relaxed)
-                && mouse.x >= r[0].load(Ordering::Relaxed)
-                && mouse.y >= r[1].load(Ordering::Relaxed)
-                && mouse.x <= r[2].load(Ordering::Relaxed)
-                && mouse.y <= r[3].load(Ordering::Relaxed);
-            let yes = mouse.kind == MouseKind::LeftDown && inside;
-            post(Event::Confirm(if yes { 1 } else { 2 }));
-        }
-        _ => {}
-    }
-}
-
-/// Who sent a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyFrom {
-    Keyboard,
-    /// A program that is not Wayfinder: one that remaps the keyboard, the on-screen keyboard, a
-    /// remote desktop. What the user does goes through it, so it counts as theirs, except to
-    /// confirm a risky step.
-    Program,
-    /// Wayfinder itself (see `act::OWN_INPUT`).
-    Wayfinder,
-}
-
-fn key_from(injected: bool, mark: usize) -> KeyFrom {
-    match (injected, mark) {
-        (true, act::OWN_INPUT) => KeyFrom::Wayfinder,
-        (true, _) => KeyFrom::Program,
-        (false, _) => KeyFrom::Keyboard,
-    }
-}
-
-/// What a key is to a risky step that waits for `wanted` (0: for a click): that key confirms it
-/// and any other is a no. The right key from a program is neither: only the user's own hand on
-/// the keyboard confirms.
-fn key_confirms(vk: u32, wanted: u32, from: KeyFrom) -> Option<bool> {
-    let right = wanted != 0 && vk == wanted;
-    match from {
-        KeyFrom::Program | KeyFrom::Wayfinder if right => None,
-        _ => Some(right),
-    }
-}
-
-/// Shift pressed and let go alone, quickly, while a task runs: the user has something to say.
-/// Shift with another key (a capital letter, Shift+click) is not a tap.
-fn shift_tap(vk: u32, down: bool, time: u32) {
-    let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
-    if !is_shift {
-        if down {
-            SHIFT_ALONE.store(false, Ordering::Relaxed);
-        }
-        return;
-    }
-    // While a task runs, and while it waits for the user to confirm a risky step.
-    let gate = GATE.load(Ordering::Relaxed);
-    let in_task = gate == GATE_RUN || gate == GATE_CONFIRM;
-    if down {
-        // Held keys repeat: only the first press counts.
-        if !SHIFT_DOWN.swap(true, Ordering::Relaxed) {
-            SHIFT_ALONE.store(true, Ordering::Relaxed);
-            SHIFT_SINCE.store(time, Ordering::Relaxed);
-            if in_task {
-                post(Event::ShiftDown);
-            }
-        }
-        return;
-    }
-    SHIFT_DOWN.store(false, Ordering::Relaxed);
-    // Let go after holding it to talk: what was said is complete.
-    if SHIFT_HELD.swap(false, Ordering::Relaxed) {
-        SHIFT_ALONE.store(false, Ordering::Relaxed);
-        post(Event::ShiftUp);
-        return;
-    }
-    let quick = time.wrapping_sub(SHIFT_SINCE.load(Ordering::Relaxed)) <= SHIFT_TAP_MS;
-    if SHIFT_ALONE.swap(false, Ordering::Relaxed) && quick && in_task {
-        post(Event::Interject);
-    }
-}
-
-/// A key of the user's during "do it": a key on its own pauses the task (a shortcut with Ctrl, Alt
-/// or Win does not, so the hotkeys work); on a risky step it answers it (see `key_confirms`).
-fn gate_key(vk: u32, from: KeyFrom) {
-    const MODIFIERS: [u16; 9] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
-    if MODIFIERS.contains(&(vk as u16)) || vk == 0x5B || vk == 0x5C {
-        return;
-    }
-    let down = |vk: u16| input::is_down(vk);
-    match GATE.load(Ordering::Relaxed) {
-        GATE_RUN => {
-            let shortcut = down(0x11) || down(0x12) || down(0x5B) || down(0x5C);
-            if !shortcut && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
-                post(Event::Pause);
-            }
-        }
-        GATE_CONFIRM => {
-            let wanted = CONFIRM_KEY.load(Ordering::Relaxed);
-            if let Some(yes) = key_confirms(vk, wanted, from) {
-                post(Event::Confirm(if yes { 1 } else { 2 }));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -945,7 +723,7 @@ fn gate_key(vk: u32, from: KeyFrom) {
 /// repeats. The rest of the time no key goes through Wayfinder.
 fn watch_escape() {
     let phase = phase();
-    let held = ESC.get().is_held(ticks());
+    let held = esc().is_held(ticks());
     let watch = phase != Phase::Idle || tts::speaking() || held;
     set_hook(watch);
     set_timer(
@@ -1011,19 +789,7 @@ fn drop_request() {
 }
 
 fn set_hook(on: bool) {
-    let watching = KEYS.with_borrow(|k| k.is_some());
-    if on && !watching {
-        // What was seen before the watch was last taken off is no longer so.
-        SHIFT_DOWN.store(input::is_down(act::VK_SHIFT.0), Ordering::Relaxed);
-        SHIFT_ALONE.store(false, Ordering::Relaxed);
-        SHIFT_HELD.store(false, Ordering::Relaxed);
-    }
-    set_watch(
-        &KEYS,
-        on,
-        || input::watch_keyboard(on_key),
-        "Esc will not cancel",
-    );
+    gate::watch_keys(on, on_key);
 }
 
 /// While an answer waits for feedback, the next physical left click is reported to the worker;
@@ -1046,23 +812,13 @@ fn on_click(mouse: Mouse) {
     }
 }
 
-/// Takes the Esc that is Wayfinder's (see `Esc`) and tells the main thread. Wayfinder's own keys
-/// pass through unseen; those of other programs count as the user's (see `KeyFrom`).
+/// Takes the Esc that is Wayfinder's (see `Esc`) and tells the main thread. The rest goes to
+/// the gate (see `gate::key_event`).
 fn on_key(press: KeyPress) -> bool {
-    let from = key_from(press.injected, press.mark);
-    let users = from != KeyFrom::Wayfinder;
-    let vk = u32::from(press.key);
-    let escape = press.key == act::VK_ESCAPE.0;
-    if users && !escape && press.down {
-        gate_key(vk, from);
-    }
-    if users {
-        shift_tap(vk, press.down, press.time);
-    }
-    if escape && users {
-        let mut esc = ESC.get();
-        let what = esc.key(press.down, press.time, phase(), tts::speaking());
-        ESC.set(esc);
+    let users = gate::key_from(press.injected, press.mark) != gate::KeyFrom::Wayfinder;
+    gate::key_event(press);
+    if press.key == act::VK_ESCAPE.0 && users {
+        let what = esc().key(press.down, press.time, phase(), tts::speaking());
         if what == EscKey::Cancel {
             post(Event::Escape);
         }
@@ -1485,7 +1241,8 @@ fn work(
     let _ = remote.send(overlay.as_ref().map(Overlay::remote));
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.resident = true;
-    assistant.gate = Arc::new(AppGate);
+    assistant.gate = Arc::new(TaskGate { on_key });
+    assistant.can_confirm = true;
     assistant.wake = Some(wake);
 
     loop {
@@ -1564,28 +1321,6 @@ mod tests {
         let running = process::Handle::open(short.id()).unwrap();
         assert!(running.ended_within(Duration::from_secs(20)));
         short.wait().unwrap();
-    }
-
-    #[test]
-    fn only_wayfinders_own_keys_are_not_the_users() {
-        assert_eq!(key_from(false, 0), KeyFrom::Keyboard);
-        assert_eq!(key_from(true, act::OWN_INPUT), KeyFrom::Wayfinder);
-        // A program that remaps the keyboard sends the keys itself, with a mark of its own or none.
-        assert_eq!(key_from(true, 0), KeyFrom::Program);
-        assert_eq!(key_from(true, 0x110), KeyFrom::Program);
-    }
-
-    #[test]
-    fn a_risky_step_is_confirmed_only_from_the_keyboard() {
-        let enter = 0x0D;
-        assert_eq!(key_confirms(enter, enter, KeyFrom::Keyboard), Some(true));
-        assert_eq!(key_confirms(enter, enter, KeyFrom::Program), None);
-        assert_eq!(key_confirms(enter, enter, KeyFrom::Wayfinder), None);
-        // Any other key is a no, whoever sends it.
-        assert_eq!(key_confirms(0x41, enter, KeyFrom::Keyboard), Some(false));
-        assert_eq!(key_confirms(0x41, enter, KeyFrom::Program), Some(false));
-        // It waits for a click: no key confirms it.
-        assert_eq!(key_confirms(enter, 0, KeyFrom::Keyboard), Some(false));
     }
 
     #[test]

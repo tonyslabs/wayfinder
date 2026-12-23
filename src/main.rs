@@ -2,8 +2,8 @@
 //!
 //! `wayfinder --quit` closes the running one, as its menu's Quit does;
 //! `wayfinder --config <path>` uses another settings file;
-//! `wayfinder --settings [section]` opens the settings window. Started again while it runs, it
-//! opens the settings window too.
+//! `wayfinder --settings [section]` opens the settings window (not on Linux yet). Started again
+//! while it runs, it only says so.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -16,6 +16,7 @@ const LOG_LIMIT: u64 = 2 * 1024 * 1024;
 fn main() {
     // SAFETY: nothing else runs yet: no thread reads the environment.
     unsafe { wayfinder::gemini::take_env_key() };
+    wayfinder::platform::input::quit_on_signals();
     if std::env::args().nth(1).as_deref() == Some("--quit") {
         if let Err(e) = wayfinder::app::quit_running() {
             eprintln!("Wayfinder: {e:#}");

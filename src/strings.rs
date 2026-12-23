@@ -94,6 +94,20 @@ pub struct Strings {
     pub private_window: &'static str,
     pub no_picture_hidden: &'static str,
     pub no_picture_terminal: &'static str,
+    /// The keyboard and the mouse cannot be watched, so nothing is done.
+    pub cannot_watch: &'static str,
+    /// The model did not find what was asked for.
+    pub not_seen: &'static str,
+    /// An app that ends the session or removes something is not opened.
+    pub app_risky: &'static str,
+    /// Nothing is done without the drawings on screen.
+    pub no_overlay: &'static str,
+    /// An address that runs code or opens a file of the computer.
+    pub bad_address: &'static str,
+    /// An address the user did not say; {dest} is where it goes.
+    pub confirm_address: &'static str,
+    /// A file about to be dragged; {name}.
+    pub confirm_drag: &'static str,
     // The journal's digest.
     pub requests: &'static str,
     pub request_one: &'static str,
@@ -209,6 +223,13 @@ pub static EN: Strings = Strings {
     private_window: "This window is private, so I did not send it to Gemini.",
     no_picture_hidden: "no picture: a private window shares its place on the screen",
     no_picture_terminal: "no picture: terminals are not captured (capture_terminals)",
+    cannot_watch: "I cannot watch your keyboard and mouse, so I do nothing",
+    not_seen: "I do not see that in this window",
+    app_risky: "I leave opening {app} to you",
+    no_overlay: "Without the drawings on screen I do nothing: start a compositor such as picom",
+    bad_address: "I never write that kind of address",
+    confirm_address: "This goes to {dest}, which you did not say. Click the field to allow it",
+    confirm_drag: "Click {name} to let me drag it",
     requests: "requests",
     request_one: "request",
     answered: "answered",
@@ -322,6 +343,13 @@ pub static ES: Strings = Strings {
     private_window: "Esta ventana es privada, así que no la envié a Gemini.",
     no_picture_hidden: "sin imagen: una ventana privada comparte su sitio en la pantalla",
     no_picture_terminal: "sin imagen: las terminales no se capturan (capture_terminals)",
+    cannot_watch: "No puedo vigilar tu teclado y ratón, así que no hago nada",
+    not_seen: "No veo eso en esta ventana",
+    app_risky: "Abrir {app} te lo dejo a ti",
+    no_overlay: "Sin los dibujos en pantalla no hago nada: arranca un compositor como picom",
+    bad_address: "Ese tipo de dirección no la escribo nunca",
+    confirm_address: "Esto va a {dest}, que no dijiste. Haz clic en el campo para permitirlo",
+    confirm_drag: "Haz clic en {name} para que lo arrastre",
     requests: "peticiones",
     request_one: "petición",
     answered: "respondidas",

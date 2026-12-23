@@ -7,13 +7,16 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::res::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, MapState, WindowClass};
+use x11rb::protocol::xproto::{
+    self, Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 
 use super::{a11y, process};
@@ -475,6 +478,52 @@ impl X {
         self.client(self.top_of(focus)?).ok()
     }
 
+    fn has_keyboard(&self, window: u32) -> bool {
+        if self.active() != Some(window) {
+            return false;
+        }
+        let focus = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let Some(focus) = focus.map(|r| r.focus) else {
+            return false;
+        };
+        // 1 follows the pointer: it goes to whatever is under it.
+        focus > 1 && focus != self.root && self.top_of(focus) == self.top_of(window)
+    }
+
+    fn bring_to_front(&self, window: u32) -> bool {
+        if self.active() == Some(window) {
+            return true;
+        }
+        let message = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms._NET_ACTIVE_WINDOW,
+            // 2: asked by a pager, which window managers follow.
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        if self
+            .conn
+            .send_event(false, self.root, mask, message)
+            .is_err()
+            || self.conn.flush().is_err()
+        {
+            return false;
+        }
+        let since = Instant::now();
+        while since.elapsed() < FRONT_WAIT {
+            std::thread::sleep(Duration::from_millis(30));
+            if self.active() == Some(window) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The app windows of the screen's desktops, hidden ones too: those a window manager
     /// manages and those that show.
     fn clients(&self) -> Result<Vec<u32>> {
@@ -683,10 +732,58 @@ pub fn check_responding(window: isize) -> Result<()> {
     a11y::ping(pid)
 }
 
-/// Brings a window to the front; whether it is there. An action: phase 5.
-pub fn bring_to_front(_window: isize) -> bool {
-    false
+/// Whether the window with the keyboard is `window`: the one in front, with the X focus in it.
+/// A launcher takes the focus, or grabs the keyboard (see `input::keyboard_grabbed`), without
+/// changing which window is in front.
+pub fn has_keyboard(window: isize) -> bool {
+    let Ok(window) = id(window) else {
+        return false;
+    };
+    server().is_ok_and(|x| x.has_keyboard(window))
 }
+
+/// Whether what shows at a point is a popup of `window`'s own app (a menu, a list of
+/// suggestions): a window the window manager does not manage, from the same process.
+pub fn popup_of(window: isize, x: i32, y: i32) -> bool {
+    let Some(top) = window_at(x, y) else {
+        return false;
+    };
+    let (Ok(top_id), Ok(server)) = (id(top), server()) else {
+        return false;
+    };
+    process_of(window).is_some_and(|pid| process_of(top) == Some(pid))
+        && server
+            .conn
+            .get_window_attributes(top_id)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.override_redirect)
+}
+
+/// Whether a compositor runs: without one the overlay cannot be drawn.
+pub fn composited() -> bool {
+    server().is_ok_and(|x| {
+        let name = format!("_NET_WM_CM_S{}", x.screen);
+        x.conn
+            .intern_atom(false, name.as_bytes())
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|a| x.conn.get_selection_owner(a.atom).ok()?.reply().ok())
+            .is_some_and(|o| o.owner != x11rb::NONE)
+    })
+}
+
+/// Brings a window to the front; whether it is there. The window manager is asked, as a taskbar
+/// does (`_NET_ACTIVE_WINDOW`): no input is sent.
+pub fn bring_to_front(window: isize) -> bool {
+    let Ok(window) = id(window) else {
+        return false;
+    };
+    server().is_ok_and(|x| x.bring_to_front(window))
+}
+
+/// How long the window manager is given to bring a window forward.
+const FRONT_WAIT: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {

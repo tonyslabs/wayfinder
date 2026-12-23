@@ -131,15 +131,18 @@ pub fn bring_to_front(window: isize) -> bool {
 /// not move; a window without one gets Page Down / Page Up, when it is in front. Says how, for
 /// the log.
 pub fn scroll(window: isize, control: Option<&Control>, down: bool) -> Result<&'static str> {
+    may_act_in(window)?;
     let target = match control {
         Some(c) => c.scrollable_around(),
         None => largest_scrollable(window)?,
     };
+    input::check_step()?;
     if let Some(p) = target
-        && took(p.scroll(down))
+        && took(p.scroll(down)?)
     {
-        return Ok("the scroll pattern");
+        return Ok("the wheel");
     }
+    may_type_in(window)?;
     if !has_focus(window) {
         bail!("bring the window to the front so I can scroll in it");
     }
@@ -161,18 +164,62 @@ pub fn is_password(control: &Control) -> bool {
     treated_as_password(control.password())
 }
 
+/// Why nothing is sent to a window that cannot be told whose it is, or shows another computer.
+pub const NOT_THIS_WINDOW: &str =
+    "that window is not one Wayfinder acts in (unidentified, or another computer's screen)";
+/// Why nothing is typed into a terminal.
+pub const NO_TERMINALS: &str = "Wayfinder never types into a terminal";
+
+/// Whether anything may be done in `window` at all: a terminal is not even clicked in (a
+/// middle click pastes, and a menu item runs).
+pub fn may_act(window: &crate::uia::ForegroundWindow) -> Result<()> {
+    if !window.is_identified() || window.is_remote_viewer() {
+        bail!(NOT_THIS_WINDOW);
+    }
+    if window.is_terminal() {
+        bail!(NO_TERMINALS);
+    }
+    Ok(())
+}
+
+/// Whether keys may be sent to `window`.
+pub fn may_type(window: &crate::uia::ForegroundWindow) -> Result<()> {
+    may_act(window)
+}
+
+fn may_act_in(window: isize) -> Result<()> {
+    may_act(&desktop::describe(window)?)
+}
+
+fn may_type_in(window: isize) -> Result<()> {
+    may_type(&desktop::describe(window)?)
+}
+
 /// Uses a control the way a click would: invoke a button, select a tab or list item, toggle a
 /// checkbox, open a menu. Falls back to a real click at its centre.
 pub fn activate(window: isize, control: &Control) -> Result<Used> {
+    may_act_in(window)?;
+    if !control.is_enabled() {
+        bail!(Refused("the control is disabled".into()));
+    }
+    // Activating a text field is pressing Enter in it: it only gets the caret.
+    if control.is_text_field() {
+        control
+            .focus()
+            .context("the field does not take the focus")?;
+        return Ok(Used::Click);
+    }
     for (what, used) in [
         (Ask::Invoke, Used::Invoke),
         (Ask::Select, Used::Select),
         (Ask::Toggle, Used::Toggle),
     ] {
+        input::check_step()?;
         if took(control.ask(what)) {
             return Ok(used);
         }
     }
+    input::check_step()?;
     if let Some(collapsed) = control.is_collapsed() {
         let (what, used) = if collapsed {
             (Ask::Expand, Used::Expand)
@@ -183,6 +230,7 @@ pub fn activate(window: isize, control: &Control) -> Result<Used> {
             return Ok(used);
         }
     }
+    input::check_step()?;
     if took(control.ask(Ask::DefaultAction)) {
         return Ok(Used::DefaultAction);
     }
@@ -199,17 +247,30 @@ pub fn set_text(window: isize, control: &Control, element: &UiElement, text: &st
     if is_password(control) {
         bail!(NO_PASSWORDS);
     }
+    may_type_in(window)?;
     let web = control.is_web();
     // In a web page or a web-view app the page's own editor never hears of a text put in
     // through the accessibility tree: the box shows it, but Send sends what the editor had (a
     // draft, or nothing). There the text is typed, as a person would.
-    if !web && control.is_writable() && took(control.set_value(text)) {
-        return Ok(Used::SetValue);
+    if control.is_numeric() && ambiguous_number(text) {
+        bail!(Refused(format!(
+            "\"{text}\" may be a thousand or one and a fraction: write the number without a \
+             separator, or with its decimals"
+        )));
+    }
+    if !web && control.is_writable() {
+        input::check_step()?;
+        if took(control.set_value(text)) {
+            // The keyboard goes with it: Enter after it is for this field.
+            let _ = control.focus();
+            return Ok(Used::SetValue);
+        }
     }
     // It cannot be written, or a web page: focus the control and type, after selecting what is
     // there.
     let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
+    typing_goes_to(window, control)?;
     send(&[key(VK_CONTROL, false), key(Key(0x41), false)])?; // Ctrl+A
     send(&[key(Key(0x41), true), key(VK_CONTROL, true)])?;
     type_lines(text, line_break)?;
@@ -221,9 +282,12 @@ pub fn add_text(window: isize, control: &Control, element: &UiElement, text: &st
     if is_password(control) {
         bail!(NO_PASSWORDS);
     }
+    may_type_in(window)?;
     let web = control.is_web();
     // Native text boxes may take it with no keys and no formatting lost.
+    input::check_step()?;
     if !web && control.append(text) {
+        let _ = control.focus();
         return Ok(Used::Added);
     }
     // Another plain text box (not a document, which may be formatted) takes its whole text.
@@ -231,15 +295,37 @@ pub fn add_text(window: isize, control: &Control, element: &UiElement, text: &st
         && element.kind == "edit"
         && control.is_writable()
         && let Some(now) = control.value()
+        // Never put back a text that was cut: the rest would be lost.
+        && control.holds_no_more_than(&now)
         && took(control.set_value(&format!("{now}{text}")))
     {
+        let _ = control.focus();
         return Ok(Used::SetValue);
     }
     let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
+    typing_goes_to(window, control)?;
     press_named(TEXT_END)?;
     type_lines(text, line_break)?;
     Ok(Used::Typed)
+}
+
+/// Whether a number written with one separator and three digits after it could be read two ways
+/// ("1,000", "1.000"), or with both separators.
+fn ambiguous_number(text: &str) -> bool {
+    let text = text.trim().trim_start_matches(['-', '+']);
+    if text.contains(',') && text.contains('.') {
+        return true;
+    }
+    text.split_once([',', '.']).is_some_and(|(whole, rest)| {
+        (1..=3).contains(&whole.len())
+            && !whole.starts_with('0')
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && rest.len() % 4 == 3
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b',' || b == b'.')
+    })
 }
 
 /// Why nothing is typed into a password field.
@@ -331,21 +417,40 @@ fn focus_to_type(window: isize, control: &Control, web: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether `window` has the keyboard: it is the window in front.
-fn has_focus(window: isize) -> bool {
-    desktop::foreground().is_ok_and(|w| w.hwnd == window)
+/// Whether `window` has the keyboard: it is the window in front, the X focus is in it, and no
+/// launcher or menu has grabbed the keyboard.
+pub fn has_focus(window: isize) -> bool {
+    desktop::has_keyboard(window) && !input::keyboard_grabbed().unwrap_or(true)
+}
+
+/// Fails unless what is typed now goes into `control`: asked of the app after giving it the
+/// keyboard, since a click or a focus may land elsewhere (another field, a password one).
+fn typing_goes_to(window: isize, control: &Control) -> Result<()> {
+    let focus =
+        a11y::focused(window).context("the system does not say which field has the keyboard")?;
+    if treated_as_password(focus.password) {
+        bail!(NO_PASSWORDS);
+    }
+    let there = control.rect().unwrap_or_default();
+    if !focus.editable || focus.terminal || !focus.rect.intersects(&there) {
+        bail!(Refused(
+            "the keyboard did not go to that field: nothing was typed".into()
+        ));
+    }
+    Ok(())
 }
 
 /// How long a field takes to show the caret after a click or a focus.
 pub const FOCUS_SETTLE: Duration = Duration::from_millis(150);
 
-/// Whether the point shows `window` (nothing else on top of it there).
-fn covers(window: isize, x: i32, y: i32) -> bool {
-    desktop::window_at(x, y) == Some(window)
+/// Whether the point shows `window`, or a menu or list its app opened over it.
+pub fn covers(window: isize, x: i32, y: i32) -> bool {
+    desktop::window_at(x, y) == Some(window) || desktop::popup_of(window, x, y)
 }
 
 /// A real left click at a screen point of `window`, only if the window is what is there.
 pub fn click_at(window: isize, x: i32, y: i32) -> Result<()> {
+    may_act_in(window)?;
     if !covers(window, x, y) {
         bail!("something covers that spot; bring the window to the front and ask again");
     }
@@ -364,6 +469,7 @@ const DRAG_MOVES: i32 = 16;
 /// start a drag only once it has moved a little), the button comes up, and the pointer goes back
 /// where it was.
 pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    may_act_in(window)?;
     if !covers(window, from.0, from.1) || !covers(window, to.0, to.1) {
         bail!("something covers that spot; bring the window to the front and ask again");
     }
@@ -374,6 +480,7 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         y: to.1,
         up: true,
     };
+    let user = input::activity();
     let result = (|| -> Result<()> {
         send(&[Input::Move {
             x: from.0,
@@ -388,6 +495,9 @@ pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         pause(80);
         for i in 1..=DRAG_MOVES {
             let (x, y) = between(from, to, i, DRAG_MOVES);
+            if input::activity() != user {
+                return Err(input::TookOver.into());
+            }
             send(&[Input::Move { x, y }])?;
             pause(16);
         }
@@ -524,14 +634,16 @@ fn key(vk: Key, up: bool) -> Input {
     Input::Key { key: vk.0, up }
 }
 
-/// Types text on the keyboard as a person would, into whatever has the keyboard focus, with the
-/// guards `set_text` has for a field it is given.
+/// Types text on the keyboard as a person would, into the field that has the keyboard focus:
+/// with the guards `set_text` has for a field it is given, and only into a text field (a letter
+/// pressed on a page or a list may do something: delete a mail, press a button).
 pub fn type_keys(
     window: &crate::uia::ForegroundWindow,
     text: &str,
     blocked: &dyn Fn(&crate::uia::ForegroundWindow) -> bool,
 ) -> Result<()> {
-    let asked = || crate::uia::focus_is_password(window, blocked);
+    may_type(window)?;
+    let asked = || crate::uia::focused_field(window, blocked);
     let focus = asked().or_else(|| {
         // Between one window and the next no focus is named for a moment.
         std::thread::sleep(FOCUS_SETTLE);
@@ -541,20 +653,56 @@ pub fn type_keys(
     type_text(text)
 }
 
-/// Whether `text` may be typed where the keyboard focus is; `focus` says whether that is a
-/// password field, when Windows can tell.
-fn may_type_keys(focus: Option<bool>, text: &str) -> Result<()> {
+/// What is known of where the keyboard focus is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Focus {
+    /// `None` when the toolkit does not say: it counts as a password field.
+    pub password: Option<bool>,
+    pub editable: bool,
+    pub terminal: bool,
+}
+
+/// Whether `text` may be typed where the keyboard focus is.
+fn may_type_keys(focus: Option<Focus>, text: &str) -> Result<()> {
     if has_line_break(text) {
         bail!(Refused(
             "a new line in keys is Enter, which can send: press it as its own step".into()
         ));
     }
-    match focus {
-        Some(false) => Ok(()),
-        Some(true) => bail!(NO_PASSWORDS),
-        None => bail!(Refused(
+    let Some(focus) = focus else {
+        bail!(Refused(
             "the system does not say which control has the keyboard: click the field first".into()
-        )),
+        ));
+    };
+    if treated_as_password(focus.password) {
+        bail!(NO_PASSWORDS);
+    }
+    if focus.terminal {
+        bail!(NO_TERMINALS);
+    }
+    if !focus.editable {
+        bail!(Refused(
+            "the keyboard is not in a text field: click the field first".into()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a key or a shortcut may be pressed where the focus is (`None`: not told). Nothing
+/// that writes goes into a password field, or where it cannot be told it is not one.
+pub fn may_press(focus: Option<Focus>, shortcut: &Shortcut) -> Result<()> {
+    if focus.is_some_and(|f| f.terminal) {
+        bail!(NO_TERMINALS);
+    }
+    let moves = matches!(shortcut.key, VK_TAB | VK_ESCAPE);
+    let writes = matches!(shortcut.key, VK_SPACE | VK_BACK | VK_DELETE)
+        || (shortcut.has(VK_CONTROL) && (shortcut.key == Key(0x56) || shortcut.key == Key(0x58)))
+        || (shortcut.has(VK_SHIFT) && shortcut.key == VK_INSERT);
+    match focus.map(|f| f.password) {
+        Some(Some(true)) if !moves => bail!(NO_PASSWORDS),
+        Some(Some(false)) => Ok(()),
+        _ if writes => bail!(NO_PASSWORDS),
+        _ => Ok(()),
     }
 }
 
@@ -588,21 +736,70 @@ fn send(inputs: &[Input]) -> Result<()> {
 }
 
 #[cfg(test)]
+mod number_tests {
+    #[test]
+    fn a_number_that_reads_two_ways_is_ambiguous() {
+        for text in ["1,000", "1.000", "12,500", "1.234,5", "1,000,000", "-2,000"] {
+            assert!(super::ambiguous_number(text), "{text}");
+        }
+        for text in [
+            "1000",
+            "1,5",
+            "0,500",
+            "3.14",
+            "2,50",
+            "1234.567",
+            "hola, mundo",
+        ] {
+            assert!(!super::ambiguous_number(text), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn keys_are_never_typed_into_a_password_field() {
-        assert!(may_type_keys(Some(false), "12*8=").is_ok());
+        let field = |password, editable| {
+            Some(Focus {
+                password,
+                editable,
+                terminal: false,
+            })
+        };
+        assert!(may_type_keys(field(Some(false), true), "12*8=").is_ok());
         let why = |focus, text| may_type_keys(focus, text).unwrap_err();
-        assert_eq!(why(Some(true), "hunter2").to_string(), NO_PASSWORDS);
+        for password in [Some(true), None] {
+            assert_eq!(
+                why(field(password, true), "hunter2").to_string(),
+                NO_PASSWORDS
+            );
+        }
         // Told to the model, which can go another way: nothing was typed.
-        assert!(why(None, "hello").downcast_ref::<Refused>().is_some());
-        assert!(
-            why(Some(false), "hello\nthere")
-                .downcast_ref::<Refused>()
-                .is_some()
-        );
+        for (focus, text) in [
+            (None, "hello"),
+            (field(Some(false), false), "e"),
+            (field(Some(false), true), "hello\nthere"),
+        ] {
+            assert!(why(focus, text).downcast_ref::<Refused>().is_some());
+        }
+        let terminal = Some(Focus {
+            password: Some(false),
+            editable: true,
+            terminal: true,
+        });
+        assert_eq!(why(terminal, "ls").to_string(), NO_TERMINALS);
+        let press = |focus, key: &str| may_press(focus, &shortcut(key).unwrap()).is_ok();
+        for key in ["space", "backspace", "ctrl+v", "enter"] {
+            assert!(!press(field(Some(true), true), key), "{key}");
+        }
+        for key in ["space", "backspace", "ctrl+v", "delete"] {
+            assert!(!press(None, key), "{key} where nobody knows");
+        }
+        assert!(press(None, "ctrl+t") && press(field(Some(true), true), "tab"));
+        assert!(!press(terminal, "ctrl+t"));
     }
 
     #[test]

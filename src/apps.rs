@@ -295,25 +295,21 @@ pub fn find(name: &str) -> Result<Option<App>> {
     if wanted.is_empty() {
         return Ok(None);
     }
-    if let Some((_, program)) = EVERYDAY
-        .iter()
-        .find(|(names, _)| names.iter().any(|n| *n == wanted))
-    {
-        return Ok(Some(App {
-            name: name.trim().to_string(),
-            program: program.to_string(),
-            arguments: None,
-        }));
-    }
-    let found = match best_match(&wanted, &start_apps(false)?) {
-        Some(app) => Some(app.clone()),
+    // An everyday name goes by its other names too ("calculadora" is "Calculator" on an English
+    // desktop).
+    let mut names = names_of(&wanted);
+    names.retain(|n| *n != wanted);
+    names.insert(0, wanted);
+    let best = |apps: &[StartApp]| names.iter().find_map(|n| best_match(n, apps).cloned());
+    let found = match best(&start_apps(false)?) {
+        Some(app) => Some(app),
         // Installed in the last minutes, perhaps: the list is read again once.
-        None => best_match(&wanted, &start_apps(true)?).cloned(),
+        None => best(&start_apps(true)?),
     };
     Ok(found.map(|app| App {
         name: app.name,
-        program: "explorer.exe".into(),
-        arguments: Some(format!("shell:AppsFolder\\{}", app.id)),
+        program: app.id,
+        arguments: None,
     }))
 }
 

@@ -26,7 +26,7 @@ use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
-use crate::brain::{Brain, Language};
+use crate::brain::{self, Brain, Language};
 use crate::cancel::unless_cancelled;
 use crate::clock::Stamp;
 use crate::config::{Config, State};
@@ -47,19 +47,26 @@ use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
 use crate::{capture, tts, uia};
 
-/// Acting on the desktop (clicks, keys, apps) is not on Linux yet (phase 5, see
-/// `docs/LINUX.md`): until then every request is answered by pointing or in words.
-const ACTIONS: bool = false;
+/// Whether a send is asked about by voice and done on a spoken "yes". Not until there is a
+/// voice that asks (phase 5b): every risky step waits for the user's own click or key.
+const VOICE_CONFIRM: bool = false;
 
-/// How a task came to be done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a task was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DoAs {
-    /// Asked for with "do it" (its hotkey or "hazlo…").
+    /// Typed.
     Asked,
-    /// Heard as a command: shown first, so a misheard one can still be stopped.
-    Auto,
-    /// "Enséñame cómo…": a lesson, where the user does each click.
+    /// Said: what was heard is shown first, so a misheard request can be stopped.
+    Spoken,
+    /// Point at each control and let the user click it.
+    #[allow(dead_code)]
     Lesson,
+}
+
+/// What a request asks Wayfinder to do itself, if it does: it starts with "hazlo" / "do it", or
+/// was said after the "do it" hotkey. Empty: what was shown last.
+fn task_to_do(text: &str, mode: Mode) -> Option<String> {
+    agent::do_prefix(text).or_else(|| (mode == Mode::Do).then(|| text.to_string()))
 }
 
 /// Silence after speech that ends the request.
@@ -299,6 +306,8 @@ pub struct Assistant {
     pub journal: Journal,
     /// The user's side of "do it"; the terminal has none.
     pub gate: Arc<dyn Gate>,
+    /// The gate can wait for the user's own click or key.
+    pub can_confirm: bool,
     /// Shared with the wake-word listener, when there is one: a request started by a name reads
     /// the sound after it from there.
     pub wake: Option<Arc<wake::Shared>>,
@@ -397,6 +406,7 @@ impl Assistant {
             lessons: Lessons::load(),
             journal,
             gate: Arc::new(NoGate),
+            can_confirm: false,
             wake: None,
             overlay,
             gemini: None,
@@ -493,7 +503,8 @@ impl Assistant {
 
     /// The conversation so far, as notes for the model, which is not told about private windows.
     fn earlier(&mut self) -> Vec<String> {
-        self.conversation.notes()
+        let notes = self.conversation.notes();
+        notes.iter().map(|n| brain::as_data(n)).collect()
     }
 
     /// The name cut short the request being thought about: it is kept in the conversation, so
@@ -554,6 +565,33 @@ impl Assistant {
         self.conversation.add(app, request, &reply, kind, private);
     }
 
+    /// A typed task for `window` (the terminal's `do`), behind the same gate as a spoken one.
+    pub fn do_typed(
+        &mut self,
+        task: &str,
+        window: ForegroundWindow,
+        flags: &Flags,
+    ) -> Result<Outcome> {
+        let request = match agent::do_prefix(task) {
+            Some(rest) if !rest.trim().is_empty() => rest,
+            _ => task.to_string(),
+        };
+        let lang = State::load().language(&self.config.ui_language);
+        let anchor = Some(window.rect);
+        let result = if self.blocked(&window) {
+            Ok(Outcome::Blocked)
+        } else {
+            self.begins_in(&window);
+            if self.saw_private.get() {
+                Ok(Outcome::Private)
+            } else {
+                self.do_task(&request, lang, window, flags, &|_| {}, DoAs::Asked)
+            }
+        };
+        let result = flags.or_cancelled(result);
+        self.finish(result, flags, anchor)
+    }
+
     /// A typed request about `window`.
     pub fn answer(
         &mut self,
@@ -581,7 +619,9 @@ impl Assistant {
                 Ok(Outcome::Private)
             } else {
                 let lang = State::load().language(&self.config.ui_language);
-                if let Some(command) = preferences::command(request) {
+                if let Some(task) = agent::do_prefix(request).filter(|t| !t.trim().is_empty()) {
+                    self.do_task(&task, lang, window, flags, &|_| {}, DoAs::Asked)
+                } else if let Some(command) = preferences::command(request) {
                     let anchor = Some(window.rect);
                     self.preference(command, request, lang, anchor)
                 } else if intent::wants_clear(request) {
@@ -837,30 +877,13 @@ impl Assistant {
         }
         // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
         // screen: it is answered from pictures of every monitor, not done as a task.
-        if ACTIONS && agent::do_prefix(&text).is_none() && intent::wants_screen(&text) {
+        if agent::do_prefix(&text).is_none() && intent::wants_screen(&text) {
             return self.about_screen(&text, lang, window, flags);
         }
         // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
-        let obey = ACTIONS && !State::load().obey_off;
-        // "Play Patience by Tame Impala": the player's search opens at once, and the model only
-        // has to play the top result instead of finding the search, typing and running it.
-        if ACTIONS
-            && (obey || mode == Mode::Do)
-            && agent::do_prefix(&text).is_none()
-            && let Some(search) =
-                media::search(&text, &self.config.media.default_app, &window.process)
-            && let Some(found) = self.open_search(&search, lang)
-        {
-            return self.do_task(&text, lang, found, flags, phase, DoAs::Auto);
-        }
-        let (task, auto) = match (agent::do_prefix(&text).filter(|_| ACTIONS), mode) {
-            (Some(task), _) => (Some(task), false),
-            (None, Mode::Do) if ACTIONS => (Some(text.clone()), false),
-            (None, Mode::Teach) if obey && intent::is_command(&text) => (Some(text.clone()), true),
-            (None, _) => (None, false),
-        };
+        let task = task_to_do(&text, mode);
         if let Some(task) = task {
             let (task, lang) = if task.trim().is_empty() {
                 match self
@@ -874,8 +897,7 @@ impl Assistant {
             } else {
                 (task, lang)
             };
-            let how = if auto { DoAs::Auto } else { DoAs::Asked };
-            return self.do_task(&task, lang, window, flags, phase, how);
+            return self.do_task(&task, lang, window, flags, phase, DoAs::Spoken);
         }
 
         // "No, it's in the View menu" right after an answer in the same window: ask the same
@@ -899,11 +921,8 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
-        // "¿Qué dice el error en el bloc de notas?" while another window is in front. A lesson
-        // about another app ("enséñame a exportar en Word") goes to it by itself.
-        if !(obey && intent::wants_lesson(&text))
-            && let Some(named) = self.named_window(&text, &window)
-        {
+        // "¿Qué dice el error en el bloc de notas?" while another window is in front.
+        if let Some(named) = self.named_window(&text, &window) {
             return self.explain(&text, lang, named, flags);
         }
         if intent::wants_screen(&text) {
@@ -915,21 +934,9 @@ impl Assistant {
         if self.wants_words(&text) {
             return self.explain(&text, lang, window, flags);
         }
-        // Everything else is done for the user ("¿dónde está el historial?" opens it), unless
-        // they ask to be taught ("explícame cómo…", "dime dónde…"), a "¿y ese?" follows a
-        // pointed answer, or "do what I ask" is off in the menu. The preview before the first
-        // step leaves time to stop it with Esc.
-        let teach = !obey
-            || intent::wants_teaching(&text)
-            || (conversation::follows_up(&text) && self.conversation.last_pointed());
-        // "Enséñame cómo…", "show me how…": a lesson, across windows, one pointer at a time.
-        if obey && intent::wants_teaching(&text) {
-            return self.do_task(&text, lang, window, flags, phase, DoAs::Lesson);
-        }
-        if teach {
-            return self.point(&text, lang, window, flags, None);
-        }
-        self.do_task(&text, lang, window, flags, phase, DoAs::Auto)
+        // Nothing is done that was not asked with "hazlo" / "do it" or the "do it" hotkey:
+        // everything else is pointed at or explained.
+        self.point(&text, lang, window, flags, None)
     }
 
     /// Keeps a preference, or forgets them all, and says so.
@@ -1002,47 +1009,6 @@ impl Assistant {
             from_memory: false,
             correction: false,
         })
-    }
-
-    /// Opens a player's search for a "play…" request, and turns shuffle on when it was asked
-    /// for. The player's window, in front; `None` when it did not open, and the model does it all.
-    fn open_search(&mut self, search: &media::Search, lang: Language) -> Option<ForegroundWindow> {
-        let found = match media::open_search(search) {
-            Ok(Some(window)) => window,
-            Ok(None) => {
-                info!(
-                    "media: {}'s search did not come to the front",
-                    search.player.name
-                );
-                return None;
-            }
-            Err(e) => {
-                // The link it could not open holds what to search for.
-                warn!(
-                    "media: opening {}'s search: {}",
-                    search.player.name,
-                    logged::unquoted(&format!("{e:#}"))
-                );
-                return None;
-            }
-        };
-        if search.shuffle {
-            let shuffle = media::Request {
-                action: media::Action::Shuffle(Some(true)),
-                player: Some(search.player),
-                bare: false,
-            };
-            let say = strings::for_language(lang);
-            if let Err(e) = media::run(&shuffle, &self.config.media.default_app, say) {
-                warn!("media: shuffle before playing: {e:#}");
-            }
-        }
-        self.task_notes.push(format!(
-            "{} is already open on its search for \"{}\": play the result that best matches \
-             the request (the top result, usually). Do not search again.",
-            search.player.name, search.query
-        ));
-        Some(found)
     }
 
     /// Takes the drawings and the answer off the screen ("borra los dibujos").
@@ -1347,14 +1313,14 @@ impl Assistant {
         phase: &dyn Fn(Phase),
         how: DoAs,
     ) -> Result<Outcome> {
-        let (auto, teach) = (how == DoAs::Auto, how == DoAs::Lesson);
+        let (spoken, teach) = (how == DoAs::Spoken, how == DoAs::Lesson);
         let began = Stamp::now();
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
         // What was heard, before anything is done: a misheard command can still be stopped. The
         // first step is planned meanwhile; only acting waits for the end of it (see `agent`).
-        let not_before = auto.then(|| {
+        let not_before = spoken.then(|| {
             phase(Phase::Doing);
             self.show(
                 Status::Confirm,
@@ -1366,17 +1332,17 @@ impl Assistant {
         let brain = self.brain(flags)?;
         phase(Phase::Doing);
         // A request still shown stays on screen until the first step.
-        if !auto {
+        if !spoken {
             self.show(Status::Acting, &format!("{}: {task}", say.doing), anchor);
         }
         let mut notes = Vec::new();
         if self.config.learn {
             for l in self.lessons.paths_for(&window.app, task) {
-                notes.push(format!(
+                notes.push(brain::as_data(&format!(
                     "Last time, \"{}\" was done in this app with: {}.",
                     l.request,
                     l.path.join(", then ")
-                ));
+                )));
             }
         }
         notes.extend(preferences::notes(&preferences::load()));
@@ -1434,6 +1400,9 @@ impl Assistant {
             .as_ref()
             .and_then(|_| self.config.wake.words.first())
             .map(|w| wake::display_name(w));
+        // The same without noting it: for the windows around one that is pictured.
+        let hidden =
+            |w: &ForegroundWindow| off_limits(&self.config, &self.journal, say, w).is_some();
         let job = Task {
             request: task,
             lang,
@@ -1443,7 +1412,7 @@ impl Assistant {
             think: self.config.do_thinking && !State::load().quick_steps,
             pace: State::load().pace,
             hear: Some(&hear),
-            ask: Some(&ask),
+            ask: if VOICE_CONFIRM { Some(&ask) } else { None },
             teach,
             say_aloud: Some(&say_aloud),
             looked_at: Some(&looked_at),
@@ -1451,6 +1420,8 @@ impl Assistant {
             not_before,
             finish_unchecked: State::load().finish_unchecked,
             screenshot_max_side: self.config.screenshot_max_side,
+            hidden: &hidden,
+            capture_terminals: self.config.capture_terminals,
         };
         // A private window is never seen, even one the task opens or comes to.
         let (config, journal) = (&self.config, &self.journal);
@@ -1485,7 +1456,7 @@ impl Assistant {
         let report = report?;
         let mut ending = report.ending;
         // The terminal cannot wait for the user's own click.
-        if !self.resident && ending == Ending::Stopped(say.not_confirmed.into()) {
+        if !self.can_confirm && ending == Ending::Stopped(say.not_confirmed.into()) {
             ending = Ending::Stopped(say.terminal_cannot_confirm.into());
         }
         // Called during a pause with something else to do: that is the request now.
@@ -1629,11 +1600,11 @@ impl Assistant {
                 .iter()
                 .map(|e| format!("{} \"{}\"", e.kind, e.name))
                 .collect();
-            question.notes.push(format!(
+            question.notes.push(brain::as_data(&format!(
                 "The user first asked: \"{request}\". You pointed at {}, and the user says that is \
                  wrong (it is not on the list any more).",
                 wrong.join(", then ")
-            ));
+            )));
         }
         // What the user asked to keep in mind, on every request.
         question
@@ -2014,6 +1985,11 @@ impl Assistant {
     ) -> Option<String> {
         // Nothing is said over the user.
         tts::stop();
+        // Over a window that must not be looked at, nothing is listened to.
+        if !self.may_hear() {
+            flags.holding.store(false, Ordering::Relaxed);
+            return None;
+        }
         // The name listener kept the sound from the moment Shift went down; without it (names
         // off) the microphone opens now.
         let tap = match &opened {
@@ -2032,6 +2008,10 @@ impl Assistant {
                 return None;
             }
         };
+        // Another window may be in front by now: nothing said over it goes out.
+        if !self.may_hear() {
+            return None;
+        }
         let lang = State::load().language(&self.config.ui_language);
         let heard = match write_down(gemini, audio, lang, flags) {
             Ok(heard) => heard,
@@ -2044,6 +2024,19 @@ impl Assistant {
         // Called by name during a pause: the name is how, not what.
         let text = self.without_name(&text, named).to_string();
         (!speech::is_noise(&text, heard.silent)).then_some(text)
+    }
+
+    /// Whether what the user says now may be recorded and sent: there is a window in front,
+    /// and it is neither blocked nor private.
+    fn may_hear(&self) -> bool {
+        let Ok(front) = uia::foreground_window() else {
+            return false;
+        };
+        if self.is_private(&front) {
+            self.saw_private.set(true);
+            return false;
+        }
+        !self.blocked(&front)
     }
 
     fn show(&self, status: Status, text: &str, anchor: Option<Rect>) {
@@ -2253,6 +2246,27 @@ fn window_labels(window: &ForegroundWindow) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_hazlo_or_the_do_hotkey_acts() {
+        for text in [
+            "abre Spotify",
+            "borra el archivo",
+            "¿dónde está el historial?",
+            "enséñame a exportar",
+        ] {
+            assert_eq!(task_to_do(text, Mode::Teach), None, "{text}");
+        }
+        assert_eq!(
+            task_to_do("Hazlo: abre Spotify", Mode::Teach).as_deref(),
+            Some("abre Spotify")
+        );
+        assert!(task_to_do("do it, open Spotify", Mode::Teach).is_some());
+        assert_eq!(
+            task_to_do("abre Spotify", Mode::Do).as_deref(),
+            Some("abre Spotify")
+        );
+    }
 
     #[test]
     fn the_name_goes_with_a_request_said_in_one_breath() {

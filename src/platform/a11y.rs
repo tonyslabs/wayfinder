@@ -1,7 +1,8 @@
 //! The controls of a window, read with AT-SPI over D-Bus.
 //!
-//! Control types are the numeric ids `uia::kind_name` names. Only reading is done here: what
-//! acts on a control is phase 5. Nothing of what is read goes to the log.
+//! Control types are the numeric ids `uia::kind_name` names. What acts on a control asks its
+//! app (Action, Selection, Value, EditableText, Component), but for scrolling, which is the
+//! wheel. Nothing of what is read goes to the log.
 //!
 //! The text of a password field is never asked for, and nothing inside one is read.
 
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use zbus::blocking::{Connection, connection};
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
 
-use super::{desktop, not_yet};
+use super::{desktop, input};
 use crate::act::names_a_password;
 use crate::uia::{ForegroundWindow, Rect, kind_name};
 
@@ -31,18 +32,31 @@ pub struct Node {
     pub password: Option<bool>,
     /// Its text, when it gives one.
     pub text: Option<String>,
+    /// Text can be written in it.
+    pub editable: bool,
+    /// A terminal, or a field that says it is one (those of editors and web terminals).
+    pub terminal: bool,
+    /// A page, a list or a pane whose content moves with the wheel.
+    pub scrolls: bool,
 }
 
-/// A live control, to act on. There is none until phase 5.
+/// A live control, to act on.
 #[derive(Debug, Clone)]
 pub struct Control {
-    _private: (),
+    conn: Connection,
+    object: Object,
+    window: isize,
+    /// Where its window is counted from, for a toolkit that only knows places within it.
+    origin: Option<(i32, i32)>,
+    node: Node,
+    states: u64,
 }
 
 /// An area that scrolls up and down.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Scroller {
-    _private: (),
+    window: isize,
+    rect: Rect,
 }
 
 /// What a control may be asked to do.
@@ -72,6 +86,11 @@ const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TERMINAL: u32 = 60;
 const ROLE_LAST: u32 = 130;
 const STATE_ACTIVE: u32 = 1;
+const STATE_ENABLED: u32 = 8;
+const STATE_EXPANDABLE: u32 = 9;
+const STATE_EXPANDED: u32 = 10;
+const STATE_MULTI_LINE: u32 = 17;
+const ROLE_DOCUMENT_WEB: u32 = 95;
 const STATE_EDITABLE: u32 = 7;
 const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
@@ -169,7 +188,8 @@ trait Tree {
 
 /// One object of a tree, as walked.
 #[derive(Debug)]
-struct Seen {
+struct Seen<Id = ()> {
+    id: Id,
     node: Node,
     states: u64,
     depth: usize,
@@ -238,7 +258,12 @@ fn read_node<T: Tree>(tree: &T, id: &T::Id, texts: bool) -> Read {
         && !terminal
         && !(control_type == 50030 && !shown);
     let name = name.unwrap_or_default();
+    let terminal = terminal || (holds_text && name.to_lowercase().contains("terminal"));
     let node = Node {
+        editable: has(states, STATE_EDITABLE),
+        terminal,
+        // Scroll pane, web document, list, tree, table and tree table.
+        scrolls: matches!(role, Some(49 | ROLE_DOCUMENT_WEB | 31 | 65 | 55 | 66)),
         kind_label: if name.trim().is_empty() {
             tree.role_name(id)
         } else {
@@ -267,7 +292,7 @@ fn walk<T: Tree>(
     most: usize,
     deadline: Instant,
     texts: bool,
-) -> (Vec<Seen>, bool) {
+) -> (Vec<Seen<T::Id>>, bool) {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     let mut next = vec![(root, 0)];
@@ -283,6 +308,7 @@ fn walk<T: Tree>(
         let read = read_node(tree, &id, texts);
         complete &= read.known;
         found.push(Seen {
+            id: id.clone(),
             node: read.node,
             states: read.states,
             depth,
@@ -302,7 +328,7 @@ fn walk<T: Tree>(
 }
 
 /// A tree of which not one control was read is not an empty window.
-fn something(seen: Vec<Seen>, complete: bool) -> Result<(Vec<Seen>, bool)> {
+fn something<Id>(seen: Vec<Seen<Id>>, complete: bool) -> Result<(Vec<Seen<Id>>, bool)> {
     if seen.is_empty() {
         bail!("no control could be read in time");
     }
@@ -310,7 +336,7 @@ fn something(seen: Vec<Seen>, complete: bool) -> Result<(Vec<Seen>, bool)> {
 }
 
 /// The focused control: a password field if one says it has the focus, else the deepest.
-fn focused_of(seen: Vec<Seen>, complete: bool) -> Result<Node> {
+fn focused_of<Id>(seen: Vec<Seen<Id>>, complete: bool) -> Result<Node> {
     let focused = seen.into_iter().filter(|s| has(s.states, STATE_FOCUSED));
     let best = focused.max_by_key(|s| (s.node.password == Some(true), s.depth));
     match best {
@@ -321,7 +347,7 @@ fn focused_of(seen: Vec<Seen>, complete: bool) -> Result<Node> {
 }
 
 /// The smallest control showing at a point; of two as small, the deeper.
-fn at_point(seen: Vec<Seen>, x: i32, y: i32) -> Option<Node> {
+fn at_point<Id>(seen: Vec<Seen<Id>>, x: i32, y: i32) -> Option<Node> {
     seen.into_iter()
         .filter(|s| {
             let r = s.node.rect;
@@ -622,7 +648,23 @@ impl Tree for Bus {
 }
 
 /// The tree of a window, `time` covering all of it: the search for the window too.
-fn read(window: isize, most: usize, time: Duration, texts: bool) -> Result<(Vec<Seen>, bool)> {
+fn read(
+    window: isize,
+    most: usize,
+    time: Duration,
+    texts: bool,
+) -> Result<(Vec<Seen<Object>>, bool)> {
+    let (_, seen, complete) = read_on(window, most, time, texts)?;
+    Ok((seen, complete))
+}
+
+/// `read`, with the connection it was read on.
+fn read_on(
+    window: isize,
+    most: usize,
+    time: Duration,
+    texts: bool,
+) -> Result<(Bus, Vec<Seen<Object>>, bool)> {
     let deadline = Instant::now() + time;
     let window = desktop::describe(window)?;
     let bus = Bus::connect(CALL_LIMIT.min(time))?;
@@ -630,7 +672,8 @@ fn read(window: isize, most: usize, time: Duration, texts: bool) -> Result<(Vec<
     // A terminal's buffer is never read.
     let texts = texts && !window.is_terminal();
     let (seen, complete) = walk(&bus, frame, most, deadline, texts);
-    something(seen, complete)
+    let (seen, complete) = something(seen, complete)?;
+    Ok((bus, seen, complete))
 }
 
 /// Fails when the app of process `pid` is on the accessibility bus and gives no reply.
@@ -689,83 +732,352 @@ pub fn element_at(x: i32, y: i32, window: isize) -> Result<Node> {
     at_point(seen, x, y).context("no control there")
 }
 
-/// The controls of `window` with this type and, when not empty, this exact name. Live controls
-/// are for acting on them: phase 5.
+/// The controls of `window` that show with this type and this exact name.
 pub fn find_all(
-    _window: isize,
-    _control_type: i32,
-    _name: &str,
-    _limit: Duration,
+    window: isize,
+    control_type: i32,
+    name: &str,
+    limit: Duration,
 ) -> Result<Vec<Control>> {
-    not_yet("finding a control")
+    let (bus, seen, _) = read_on(window, READ_MOST, limit, false)?;
+    Ok(seen
+        .into_iter()
+        .filter(|s| s.node.control_type == control_type && s.node.name == name && !s.node.offscreen)
+        .map(|s| Control {
+            conn: bus.conn.clone(),
+            object: s.id,
+            window,
+            origin: bus.origin.get(),
+            node: s.node,
+            states: s.states,
+        })
+        .collect())
+}
+
+const ACTION: &str = "org.a11y.atspi.Action";
+const COMPONENT: &str = "org.a11y.atspi.Component";
+const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
+const SELECTION: &str = "org.a11y.atspi.Selection";
+const VALUE: &str = "org.a11y.atspi.Value";
+
+/// The names toolkits give the action of each kind of use.
+fn action_names(what: Ask) -> &'static [&'static str] {
+    match what {
+        Ask::Invoke => &["click", "press", "jump"],
+        Ask::Toggle => &["toggle"],
+        Ask::Expand => &["expand or contract", "expand", "open"],
+        Ask::Collapse => &["expand or contract", "collapse", "close"],
+        Ask::Select | Ask::DefaultAction => &[],
+    }
+}
+
+/// Whether text given to a field is with it: no answer in time counts, or it would go twice.
+fn took_text(answer: Answer) -> bool {
+    answer != Answer::Failed
+}
+
+/// How an app answered what it was asked to do.
+fn answer(reply: Result<bool>) -> Answer {
+    match reply {
+        Ok(true) => Answer::Done,
+        Ok(false) => Answer::Failed,
+        Err(e) if e.to_string().to_lowercase().contains("timed out") => Answer::TimedOut,
+        Err(_) => Answer::Failed,
+    }
 }
 
 impl Control {
+    fn bus(&self) -> Bus {
+        Bus {
+            conn: self.conn.clone(),
+            origin: Cell::new(self.origin),
+        }
+    }
+
     pub fn rect(&self) -> Option<Rect> {
-        None
+        Some(self.node.rect).filter(|r| !r.is_empty())
     }
 
     /// Whether it is a password field; `None` when the toolkit does not say.
     pub fn password(&self) -> Option<bool> {
-        None
+        self.node.password
     }
 
-    /// Whether it is in a web page or a web-view app.
+    pub fn is_enabled(&self) -> bool {
+        has(self.states, STATE_ENABLED)
+    }
+
+    /// A field one writes in.
+    pub fn is_text_field(&self) -> bool {
+        self.node.control_type == 50004 || self.node.editable
+    }
+
+    fn interfaces(&self) -> Vec<String> {
+        self.bus()
+            .call(&self.object, ACCESSIBLE, "GetInterfaces", &())
+            .unwrap_or_default()
+    }
+
+    fn has_interface(&self, name: &str) -> bool {
+        self.interfaces().iter().any(|i| i == name)
+    }
+
+    fn parent(bus: &Bus, of: &Object) -> Option<Object> {
+        let value = bus.property(of, ACCESSIBLE, "Parent").ok()?;
+        let (app, path) = <(String, OwnedObjectPath)>::try_from(value).ok()?;
+        (!app.is_empty() && path.as_str() != NO_OBJECT).then(|| (app, path.as_str().to_string()))
+    }
+
+    /// Whether it is in a web page or a web-view app: a browser's toolkit, or under a web
+    /// document.
     pub fn is_web(&self) -> bool {
+        let bus = self.bus();
+        let root = (
+            self.object.0.clone(),
+            "/org/a11y/atspi/accessible/root".to_string(),
+        );
+        let toolkit = bus
+            .property(&root, "org.a11y.atspi.Application", "ToolkitName")
+            .ok()
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_default()
+            .to_lowercase();
+        if ["chromium", "gecko", "webkit"]
+            .iter()
+            .any(|t| toolkit.contains(t))
+        {
+            return true;
+        }
+        let mut at = self.object.clone();
+        for _ in 0..DEEPEST {
+            if bus.role(&at).ok() == Some(ROLE_DOCUMENT_WEB) {
+                return true;
+            }
+            match Self::parent(&bus, &at) {
+                Some(up) => at = up,
+                None => break,
+            }
+        }
         false
     }
 
     /// Whether it says it takes several lines.
     pub fn is_multiline(&self) -> bool {
-        false
+        has(self.states, STATE_MULTI_LINE)
     }
 
-    pub fn ask(&self, _what: Ask) -> Answer {
-        Answer::Failed
+    /// The names of what it can be asked to do, in order.
+    fn actions(&self) -> Vec<String> {
+        let bus = self.bus();
+        let count = bus
+            .property(&self.object, ACTION, "NActions")
+            .ok()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0);
+        (0..count.min(16))
+            .map(|i| {
+                bus.call::<_, String>(&self.object, ACTION, "GetName", &i)
+                    .unwrap_or_default()
+                    .to_lowercase()
+            })
+            .collect()
+    }
+
+    fn do_action(&self, index: usize) -> Answer {
+        answer(
+            self.bus()
+                .call(&self.object, ACTION, "DoAction", &(index as i32)),
+        )
+    }
+
+    /// Selects it in the list or tab strip that holds it.
+    fn select(&self) -> Answer {
+        // Tabs, list items and tree items.
+        if !matches!(self.node.control_type, 50019 | 50007 | 50024) {
+            return Answer::Failed;
+        }
+        let bus = self.bus();
+        let Some(parent) = Self::parent(&bus, &self.object) else {
+            return Answer::Failed;
+        };
+        let Ok(index) = bus.call::<_, i32>(&self.object, ACCESSIBLE, "GetIndexInParent", &())
+        else {
+            return Answer::Failed;
+        };
+        answer(bus.call(&parent, SELECTION, "SelectChild", &index))
+    }
+
+    pub fn ask(&self, what: Ask) -> Answer {
+        match what {
+            Ask::Select => self.select(),
+            // Whatever its first action is: never a text field's (that is Enter).
+            Ask::DefaultAction if !self.is_text_field() && !self.actions().is_empty() => {
+                self.do_action(0)
+            }
+            _ => {
+                let names = action_names(what);
+                match self
+                    .actions()
+                    .iter()
+                    .position(|a| names.contains(&a.as_str()))
+                {
+                    Some(i) => self.do_action(i),
+                    None => Answer::Failed,
+                }
+            }
+        }
     }
 
     /// Whether it opens and is closed now; `None` when it does not open.
     pub fn is_collapsed(&self) -> Option<bool> {
-        None
+        has(self.states, STATE_EXPANDABLE).then(|| !has(self.states, STATE_EXPANDED))
     }
 
     /// Its whole text, when it can be read.
     pub fn value(&self) -> Option<String> {
-        None
+        if self.node.password != Some(false) {
+            return None;
+        }
+        self.bus().text(&self.object)
     }
 
-    /// Whether its text can be replaced.
+    /// Whether its text (or number) can be replaced.
     pub fn is_writable(&self) -> bool {
-        false
+        (self.node.editable && self.has_interface(EDITABLE_TEXT)) || self.has_interface(VALUE)
     }
 
-    pub fn set_value(&self, _text: &str) -> Answer {
-        Answer::Failed
+    pub fn set_value(&self, text: &str) -> Answer {
+        if self.node.password != Some(false) || self.node.terminal {
+            return Answer::Failed;
+        }
+        let bus = self.bus();
+        if self.node.editable && self.has_interface(EDITABLE_TEXT) {
+            return answer(bus.call(&self.object, EDITABLE_TEXT, "SetTextContents", &text));
+        }
+        let Ok(number) = text.trim().replace(',', ".").parse::<f64>() else {
+            return Answer::Failed;
+        };
+        let set = self.conn.call_method(
+            Some(self.object.0.as_str()),
+            self.object.1.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &(VALUE, "CurrentValue", zbus::zvariant::Value::from(number)),
+        );
+        answer(set.map(|_| true).map_err(Into::into))
+    }
+
+    /// How many characters it holds, however many of them can be read at once.
+    pub fn character_count(&self) -> Option<i32> {
+        let value = self
+            .bus()
+            .property(&self.object, "org.a11y.atspi.Text", "CharacterCount")
+            .ok()?;
+        i32::try_from(value).ok()
+    }
+
+    /// Whether what `value` gives is all of it.
+    pub fn holds_no_more_than(&self, value: &str) -> bool {
+        self.character_count()
+            .is_some_and(|n| usize::try_from(n).is_ok_and(|n| n == value.chars().count()))
+    }
+
+    /// Whether it takes a number (a slider, a progress or spin box) and no text.
+    pub fn is_numeric(&self) -> bool {
+        !(self.node.editable && self.has_interface(EDITABLE_TEXT)) && self.has_interface(VALUE)
     }
 
     /// Adds `text` at its end without keys; `false` when nothing was added.
-    pub fn append(&self, _text: &str) -> bool {
-        false
+    pub fn append(&self, text: &str) -> bool {
+        if self.node.password != Some(false)
+            || self.node.terminal
+            || !self.node.editable
+            || !self.has_interface(EDITABLE_TEXT)
+        {
+            return false;
+        }
+        let Some(end) = self.character_count() else {
+            return false;
+        };
+        let added: Result<bool> = self.bus().call(
+            &self.object,
+            EDITABLE_TEXT,
+            "InsertText",
+            &(end, text, text.len() as i32),
+        );
+        // What it said it took is never added again, whatever can be read of it.
+        took_text(answer(added))
     }
 
     pub fn focus(&self) -> Result<()> {
-        not_yet("focusing a control")
+        let taken: bool = self.bus().call(&self.object, COMPONENT, "GrabFocus", &())?;
+        if !taken {
+            bail!("the control did not take the keyboard");
+        }
+        Ok(())
     }
 
     /// The control or the nearest of its containers that scrolls.
     pub fn scrollable_around(&self) -> Option<Scroller> {
+        let bus = self.bus();
+        let mut at = self.object.clone();
+        for _ in 0..DEEPEST {
+            let read = read_node(&bus, &at, false);
+            if read.node.scrolls && !read.node.rect.is_empty() {
+                return Some(Scroller {
+                    window: self.window,
+                    rect: read.node.rect,
+                });
+            }
+            at = Self::parent(&bus, &at)?;
+        }
         None
     }
 }
 
 /// The areas of a window that scroll, with where they are.
-pub fn scrollables(_window: isize, _limit: Duration) -> Result<Vec<(Rect, Scroller)>> {
-    not_yet("finding what scrolls")
+pub fn scrollables(window: isize, limit: Duration) -> Result<Vec<(Rect, Scroller)>> {
+    let (seen, _) = read(window, READ_MOST, limit, false)?;
+    Ok(seen
+        .into_iter()
+        .map(|s| s.node)
+        .filter(|n| n.scrolls && !n.offscreen && !n.rect.is_empty())
+        .map(|n| {
+            (
+                n.rect,
+                Scroller {
+                    window,
+                    rect: n.rect,
+                },
+            )
+        })
+        .collect())
 }
 
+/// Turns of the wheel for one scroll.
+const WHEEL_CLICKS: u8 = 5;
+
 impl Scroller {
-    pub fn scroll(&self, _down: bool) -> Answer {
-        Answer::Failed
+    /// With the wheel, at its centre, only when its window is what shows there.
+    pub fn scroll(&self, down: bool) -> Result<Answer> {
+        let (x, y) = self.rect.center();
+        if desktop::window_at(x, y) != Some(self.window) {
+            return Ok(Answer::Failed);
+        }
+        let sent = input::send(&[input::Input::Wheel {
+            x,
+            y,
+            down,
+            clicks: WHEEL_CLICKS,
+        }]);
+        // The user at the mouse is not a failed scroll: nothing else is tried.
+        if let Err(e) = &sent
+            && e.is::<input::TookOver>()
+        {
+            sent?;
+            return Ok(Answer::Failed);
+        }
+        Ok(answer(sent.map(|()| true)))
     }
 }
 
@@ -840,7 +1152,7 @@ mod tests {
         }
     }
 
-    fn walked(all: Vec<Fake>, most: usize) -> (Vec<Seen>, bool, Vec<usize>) {
+    fn walked(all: Vec<Fake>, most: usize) -> (Vec<Seen<usize>>, bool, Vec<usize>) {
         let tree = Fakes {
             all,
             asked: RefCell::default(),
@@ -1096,7 +1408,7 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(60);
         assert_eq!(frames_of(&tree, &[0], later).unwrap().len(), 1);
         assert!(frames_of(&tree, &[0], Instant::now()).is_err());
-        assert!(something(Vec::new(), false).is_err());
+        assert!(something::<()>(Vec::new(), false).is_err());
     }
 
     #[test]

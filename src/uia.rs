@@ -383,6 +383,11 @@ pub fn window(hwnd: isize) -> Result<ForegroundWindow> {
     desktop::describe(hwnd)
 }
 
+/// The top-level window at a point of the screen.
+pub fn window_at(x: i32, y: i32) -> Option<isize> {
+    desktop::window_at(x, y)
+}
+
 /// Whether a window still exists.
 pub fn is_window(hwnd: isize) -> bool {
     desktop::exists(hwnd)
@@ -621,21 +626,24 @@ fn focused_in(
         .flatten()
 }
 
+/// What is known of the control with the keyboard focus (see `act::Focus`).
+pub fn focused_field(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Option<crate::act::Focus> {
+    focused_in(window, blocked).map(|n| crate::act::Focus {
+        password: n.password,
+        editable: n.editable,
+        terminal: n.terminal,
+    })
+}
+
 /// Whether the keyboard focus is in a text box or a document (where Delete deletes text).
 pub fn focus_is_text(
     window: &ForegroundWindow,
     blocked: &dyn Fn(&ForegroundWindow) -> bool,
 ) -> bool {
     focused_in(window, blocked).is_some_and(|n| holds_text(n.control_type))
-}
-
-/// Whether what is typed now goes into a password field; `None` when the toolkit does not say
-/// which control has the keyboard focus, or what it is.
-pub fn focus_is_password(
-    window: &ForegroundWindow,
-    blocked: &dyn Fn(&ForegroundWindow) -> bool,
-) -> Option<bool> {
-    focused_in(window, blocked)?.password
 }
 
 /// The control that has the keyboard focus, as a list element (numbered 0): its kind and its

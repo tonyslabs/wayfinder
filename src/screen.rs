@@ -162,6 +162,46 @@ fn check_in(source: &dyn Source, window: &mut ForegroundWindow, blocked: Blocked
     }
 }
 
+/// What was read a moment ago is looked at again right before it is used: the window is the
+/// same, at the same place and with the same title, it may still be read, and `element` is still
+/// where it was with nothing on top of it. The window is brought to the front when it has to.
+pub fn revalidate(
+    window: &ForegroundWindow,
+    element: Option<&UiElement>,
+    blocked: Blocked,
+) -> Result<()> {
+    let Some(now) = current(window) else {
+        bail!("the window is gone");
+    };
+    if let Some(why) = blocked(&now) {
+        return Err(OffLimits(why).into());
+    }
+    act::may_act(&now)?;
+    let changed = |what: &str| anyhow::Error::new(act::Gone(what.into()));
+    if now.title != window.title || now.rect != window.rect || now.process != window.process {
+        return Err(changed("the window changed"));
+    }
+    let Some(element) = element else {
+        return Ok(());
+    };
+    let control = act::find(window.hwnd, element)?;
+    let moved = || changed("the control is not where it was");
+    let rect = control.rect().ok_or_else(moved)?;
+    let (was, is) = (element.rect.center(), rect.center());
+    if (was.0 - is.0).abs() > MOVED || (was.1 - is.1).abs() > MOVED {
+        return Err(moved());
+    }
+    if !act::bring_to_front(window.hwnd) || !act::covers(window.hwnd, is.0, is.1) {
+        return Err(anyhow::Error::new(act::Refused(
+            "something covers that control".into(),
+        )));
+    }
+    Ok(())
+}
+
+/// How far a control may be from where it was read.
+const MOVED: i32 = 4;
+
 /// Uses a control the way a click would, or types `text` into it; says how, for the log.
 pub fn use_element(
     window: &ForegroundWindow,
@@ -186,18 +226,31 @@ pub fn add_text(window: &ForegroundWindow, element: &UiElement, text: &str) -> R
     ))
 }
 
-/// Presses a key in the window, which must be in front.
-pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> Result<()> {
-    if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
+/// Presses a key in the window, which must be in front and have the keyboard.
+pub fn press(
+    window: &ForegroundWindow,
+    key: &str,
+    shortcut: &act::Shortcut,
+    blocked: Blocked,
+) -> Result<()> {
+    act::may_type(window)?;
+    act::bring_to_front(window.hwnd);
+    if !act::has_focus(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can press {key} in it");
     }
+    act::may_press(
+        uia::focused_field(window, &|w| blocked(w).is_some()),
+        shortcut,
+    )?;
     act::press_shortcut(shortcut)
 }
 
 /// Types `text` on the keyboard into the window, which must be in front (keys of a calculation,
 /// a name to search).
 pub fn keys(window: &ForegroundWindow, text: &str, blocked: Blocked) -> Result<()> {
-    if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
+    act::may_type(window)?;
+    act::bring_to_front(window.hwnd);
+    if !act::has_focus(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can type in it");
     }
     act::type_keys(window, text, &|w| blocked(w).is_some())

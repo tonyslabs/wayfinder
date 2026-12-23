@@ -132,10 +132,10 @@ pub fn find(
             }
             Recall::Hints(hints) => {
                 for l in hints {
-                    notes.push(format!(
+                    notes.push(brain::as_data(&format!(
                         "Earlier, for \"{}\" in this app, the user confirmed {} \"{}\".",
                         l.request, l.kind, l.name
-                    ));
+                    )));
                 }
             }
             Recall::Nothing => {}

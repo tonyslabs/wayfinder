@@ -75,16 +75,46 @@ En `run`, el atajo otra vez mientras escucha cierra la petición; mientras piens
 - Preguntas, respuestas y audio no se registran ni con `RUST_LOG=debug` (de `ureq` y `rustls` nada más fino que `info`); el audio no se guarda.
 
 ### Sin cubrir
-- No hay acciones (clics ni teclado), voz hablada, música, bandeja ni app residente: fase 5.
+- Voz hablada, música y bandeja: fase 5b.
 - No hay captura de una ventana mientras otra bloqueada, privada o terminal comparte su sitio en pantalla, aunque esté detrás; el texto de sus controles sí se lee.
 - Los restos de una ventana privada ya cerrada o movida siguen el límite descrito en la fase 3, y ahora van a Google si se envía esa captura.
 - El idioma de la respuesta es el elegido en los ajustes, no el de la pregunta hablada.
 - No hay límite mensual de gasto: con facturación activada, se controla desde Google.
 - Las ventanas de incógnito o navegación privada no se detectan solas: hay que añadirlas a `private` o `blocked_windows`.
-- Con las acciones apagadas, una transcripción o respuesta en curso al cancelar puede terminar en Google; no se envía nada más.
+- Una transcripción o respuesta en curso al cancelar puede terminar en Google; no se envía nada más.
 
-## Antes de la fase 5
-- Un clic decidido sobre una captura debe esperar siempre al usuario: no hay nombre de control con el que medir el riesgo.
-- Las respuestas previas y los nombres de controles van en la zona no confiable del prompt: son datos, no instrucciones.
-- La captura de una tarea (`agent.rs`) necesita un predicado sin efectos para las ventanas de alrededor y leer `capture_terminals`.
-- La app residente reutiliza `Flags`; conviene uno por petición, como hace `run`.
+## Fase 5a: cómo quedó
+
+### Uso
+```sh
+wayfinder-cli do "escribe Ana en el campo Nombre" --window Brave
+wayfinder-cli run          # Ctrl+Alt+Space y «hazlo …»; `do_hotkey` hace la tarea sin decirlo
+wayfinder                  # residente, sin bandeja; `wayfinder --quit` lo cierra
+```
+Durante una tarea: Esc la cancela; un clic, la rueda, mover el ratón o una tecla la pausan; el atajo la reanuda. Solo actúa si la petición empieza por «hazlo» / "do it" o llega por `do_hotkey`; todo lo demás señala o explica (también «enséñame…»; el ajuste «obey» ya no tiene efecto). Lo hablado se muestra antes de hacerlo: ahí mover el ratón no cuenta, pero un clic o una tecla sí pausan.
+
+### Puerta de seguridad
+- Sin vigilancia de teclado y ratón (XInput2 raw) no se ejecuta nada, y se comprueba antes de cada paso.
+- Cuenta como sintético todo dispositivo esclavo que sea XTEST, sin `Device Node` o virtual en sysfs. Lo sintético pausa, pero nunca confirma.
+- Un paso con riesgo solo lo confirma un clic físico sobre el control o la tecla física, pasados 400 ms. No hay confirmación por voz.
+- Todo clic decidido sobre una captura espera al usuario.
+- Sin overlay visible (compositor) no se actúa.
+- Enter sin confirmar solo en el buscador recién escrito y que conserva el foco.
+- Una URL, dominio o correo que no esté literal en la petición, y arrastrar archivos, esperan un clic del usuario y luego lo hace Wayfinder. `javascript:`, `data:`, `file:` y `vbscript:` no se escriben.
+- Pegar espera al usuario salvo que la petición lo pida. En terminales tampoco se hace clic ni scroll.
+- La tecla de confirmación debe llevar los mismos modificadores, y el clic caer en la ventana de la tarea.
+- Si el usuario toca teclado o botones a mitad de un paso, la tarea se pausa. Con SIGTERM/SIGINT se sueltan teclas y botones y se restauran el keymap y Bloq Mayús.
+- Dos procesos de Wayfinder no envían a la vez.
+- Antes de cada acción se releen ventana (título, sitio, proceso, bloqueo) y control, y se comprueba que nada lo tape.
+- No se escribe en campos de contraseña, terminales ni visores remotos; no se pulsa Super; con el teclado tomado (rofi, dmenu) no se envía nada.
+- Las apps se abren desde su `.desktop`, sin shell; las de apagar, cerrar sesión o desinstalar se dejan al usuario.
+
+### Sin cubrir
+- La entrada física solo se prueba como función: en Xvfb todo es XTEST. Falta probar en el equipo real que un clic y una tecla propios confirmen.
+- Un remapeador basado en uinput (keyd, kmonad) cuenta como programa: con él no se puede confirmar con tecla.
+- La pantalla bloqueada no se notifica a la app residente. `--quit` usa SIGTERM.
+- Sin bandeja no hay aviso visual de que la residente está activa, ni ajustes.
+- El modelo puede dar por hecha una tarea que la ventana no permite (visto: «pestaña nueva» en una app sin pestañas pulsa Ctrl+T y dice «hecho»).
+- La app residente reutiliza un solo `Flags` entre peticiones; `run` usa uno por petición.
+
+Pruebas: `tests/act.rs` monta su propio Xvfb, bspwm, picom y D-Bus (no usa el `DISPLAY` heredado).

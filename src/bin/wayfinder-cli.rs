@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -12,9 +12,11 @@ use serde::Deserialize;
 use tiny_skia::Pixmap;
 use wayfinder::brain::{Brain, guess_language};
 use wayfinder::config::{self, CaptionSize, CaptionStyle, Config};
+use wayfinder::gate::{self, Signal, TaskGate};
 use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
 use wayfinder::platform::hotkey::{ESCAPE, Hotkeys};
+use wayfinder::platform::input::KeyPress;
 use wayfinder::strings;
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
@@ -27,6 +29,9 @@ wayfinder-cli — Wayfinder from a terminal
 Usage:
   wayfinder-cli ask \"<request>\"         point at what a typed request needs in the foreground window,
                                         or answer a question about what it shows in words
+                                        (starting with \"hazlo\" / \"do it\", it is done)
+  wayfinder-cli do \"<task>\"             carry the task out: clicks and types. Moving the mouse or
+                                        a key pauses, Esc stops, risky steps wait for your click
   wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking
   wayfinder-cli run                     hold the hotkey of the settings: press it, ask aloud, get the
                                         answer. Again while listening: the request is complete; again
@@ -79,6 +84,8 @@ The key of Gemini is read from GEMINI_API_KEY or ~/.config/wayfinder/env (mode 0
 fn main() {
     // SAFETY: nothing else runs yet: no thread reads the environment.
     unsafe { gemini::take_env_key() };
+    // Ctrl+C or a kill in the middle of typing leaves no key down and the keyboard as it was.
+    wayfinder::platform::input::quit_on_signals();
     let mut log = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn"),
     );
@@ -187,7 +194,13 @@ fn run(raw: Vec<String>) -> Result<()> {
         }
         "listen" => cmd_listen(config_path, &args),
         "run" => cmd_run(config_path, &args),
-        "do" => wayfinder::platform::not_yet("do (clicking and typing)"),
+        "do" => {
+            let task = args.positional.join(" ");
+            if task.trim().is_empty() {
+                bail!("do needs a task, for example: wayfinder-cli do \"open a new tab\"");
+            }
+            cmd_do(config_path, &task, &args)
+        }
         "bench" => {
             let file = args
                 .positional
@@ -651,10 +664,99 @@ fn looks_like_a_key(arg: &str) -> bool {
     arg.contains("AIza") || arg.contains("GEMINI_API_KEY=")
 }
 
+/// The request that runs, for the gate and the watch on Esc.
+static CURRENT: OnceLock<Arc<Mutex<Arc<Flags>>>> = OnceLock::new();
+
+fn current_flags() -> Option<Arc<Flags>> {
+    let current = CURRENT.get()?;
+    Some(current.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// The keyboard watch of the terminal: Esc cancels, the rest goes to the gate.
+fn on_key(press: KeyPress) -> bool {
+    gate::key_event(press);
+    let users = gate::key_from(press.injected, press.mark) != gate::KeyFrom::Wayfinder;
+    if users
+        && press.down
+        && u32::from(press.key) == ESCAPE
+        && let Some(flags) = current_flags()
+    {
+        flags.cancel.store(true, Ordering::Relaxed);
+    }
+    false
+}
+
+/// Gives the tasks of the terminal their gate: the user's hands on the mouse and the keyboard
+/// act on the flags of the request that runs, which are the ones in what this returns, and no
+/// others.
+fn with_gate(assistant: &mut Assistant) -> Arc<Mutex<Arc<Flags>>> {
+    let current = CURRENT.get_or_init(Default::default).clone();
+    gate::listen(|signal| {
+        let Some(flags) = current_flags() else {
+            return;
+        };
+        match signal {
+            Signal::Pause => {
+                info!("you took over: paused");
+                flags.paused.store(true, Ordering::Relaxed);
+            }
+            Signal::Confirm(yes) => flags
+                .confirm
+                .store(if yes { 1 } else { 2 }, Ordering::Relaxed),
+            Signal::Interject => flags.interject.store(true, Ordering::Relaxed),
+            Signal::ShiftDown | Signal::ShiftUp => {}
+        }
+    });
+    assistant.gate = Arc::new(TaskGate { on_key });
+    assistant.can_confirm = true;
+    current
+}
+
+/// The flags of the request that runs.
+fn flags_of(current: &Mutex<Arc<Flags>>) -> Arc<Flags> {
+    current.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The hotkey while a task runs: pause, and again to go on.
+fn pause_or_resume(flags: &Flags) {
+    if flags.paused.load(Ordering::Relaxed) {
+        info!("going on");
+        gate::remember_origin();
+        flags.paused.store(false, Ordering::Relaxed);
+    } else {
+        info!("paused by the hotkey");
+        gate::keep_pause();
+        flags.paused.store(true, Ordering::Relaxed);
+    }
+}
+
+fn cmd_do(config_path: PathBuf, task: &str, args: &Args) -> Result<()> {
+    let mut assistant = assistant(config_path.clone(), args)?;
+    let flags = flags_of(&with_gate(&mut assistant));
+    // The hotkey resumes a paused task.
+    let keys = Config::load(&config_path)?.hotkey;
+    let (modifiers, key) = config::parse_hotkey(&keys)?;
+    gate::set_hotkeys(vec![(modifiers, key)]);
+    let heard = flags.clone();
+    let hotkeys = Hotkeys::new(Box::new(move |_| pause_or_resume(&heard)))?;
+    if let Err(e) = hotkeys.add(1, modifiers, key) {
+        warn!("{keys} does not resume a paused task: {e:#}");
+    }
+    let window = target(args)?;
+    if !gate::watch_keys(true, on_key) {
+        bail!("the keyboard cannot be watched, so Esc would not stop the task: nothing is done");
+    }
+    info!("Esc stops; moving the mouse or a key pauses; {keys} goes on");
+    let outcome = assistant.do_typed(task, window, &flags);
+    gate::watch_keys(false, on_key);
+    report(outcome, assistant)
+}
+
 fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
     let mut assistant = assistant(config_path, args)?;
+    let flags = flags_of(&with_gate(&mut assistant));
     let window = target(args)?;
-    let outcome = assistant.answer(request, window, &Flags::default());
+    let outcome = assistant.answer(request, window, &flags);
     report(outcome, assistant)
 }
 
@@ -665,15 +767,26 @@ fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
             info!("{p:?}");
         }
     };
-    for turn in 1..args.times.max(1) {
+    let current = with_gate(&mut assistant);
+    // Each request has its own flags. Esc works while it runs.
+    let listen = |assistant: &mut Assistant| -> Result<Outcome> {
         let window = target(args)?;
-        let outcome = assistant.ask(window, &Flags::default(), &phase, Mode::Teach);
+        let flags = Arc::new(Flags::default());
+        *current.lock().unwrap_or_else(|e| e.into_inner()) = flags.clone();
+        if !gate::watch_keys(true, on_key) {
+            warn!("Esc does not cancel this request, and no task will be done");
+        }
+        let outcome = assistant.ask(window, &flags, &phase, Mode::Teach);
+        gate::watch_keys(false, on_key);
+        outcome
+    };
+    for turn in 1..args.times.max(1) {
+        let outcome = listen(&mut assistant);
         print_outcome(&outcome);
         info!("request {turn} done; next one in 2 s");
         std::thread::sleep(Duration::from_secs(2));
     }
-    let window = target(args)?;
-    let outcome = assistant.ask(window, &Flags::default(), &phase, Mode::Teach);
+    let outcome = listen(&mut assistant);
     report(outcome, assistant)
 }
 
@@ -681,40 +794,49 @@ fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
 const WAITING: u8 = 0;
 const LISTENING: u8 = 1;
 const BUSY: u8 = 2;
-/// The id of Esc among the hotkeys.
-const ESCAPE_ID: i32 = 2;
+const DOING: u8 = 3;
+/// The id of the "do it" hotkey.
+const DO_ID: i32 = 2;
 
-/// Holds the settings' hotkey: pressed, it takes a spoken request about the window in front.
-/// The resident app, with its tray, is not on Linux yet.
+/// Holds the settings' hotkeys: pressed, they take a spoken request about the window in front.
 fn cmd_run(config_path: PathBuf, args: &Args) -> Result<()> {
     let mut assistant = assistant(config_path.clone(), args)?;
     let keys = Config::load(&config_path)?.hotkey;
     let (modifiers, key) = config::parse_hotkey(&keys)?;
     // Each request has its own, so what one leaves behind never sees the next one's.
-    let current = Arc::new(Mutex::new(Arc::new(Flags::default())));
+    let current = with_gate(&mut assistant);
     let state = Arc::new(AtomicU8::new(WAITING));
     let (tx, rx) = std::sync::mpsc::channel();
     let (heard, heard_state) = (current.clone(), state.clone());
     let hotkeys = Hotkeys::new(Box::new(move |id| {
         let mut flags = heard.lock().unwrap_or_else(|e| e.into_inner());
-        if id == ESCAPE_ID {
-            flags.cancel.store(true, Ordering::Relaxed);
-            return;
-        }
         match heard_state.compare_exchange(WAITING, BUSY, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
                 *flags = Arc::default();
-                let _ = tx.send(());
+                let mode = if id == DO_ID { Mode::Do } else { Mode::Teach };
+                let _ = tx.send(mode);
             }
             Err(LISTENING) => flags.stop_listening.store(true, Ordering::Relaxed),
+            Err(DOING) => pause_or_resume(&flags),
             Err(_) => flags.cancel.store(true, Ordering::Relaxed),
         }
     }))?;
     hotkeys.add(1, modifiers, key)?;
+    let mut held = vec![(modifiers, key)];
+    let do_keys = Config::load(&config_path)?.do_hotkey;
+    if !do_keys.trim().is_empty() {
+        let (modifiers, key) = config::parse_hotkey(&do_keys)?;
+        match hotkeys.add(DO_ID, modifiers, key) {
+            Ok(()) => held.push((modifiers, key)),
+            Err(e) => warn!("{do_keys} does not do a task: {e:#}"),
+        }
+    }
+    gate::set_hotkeys(held);
     println!("holding {keys}: press it and ask; Esc cancels (Ctrl+C to stop)");
     let phase = |p: Phase| {
         match p {
             Phase::Listening => state.store(LISTENING, Ordering::SeqCst),
+            Phase::Doing => state.store(DOING, Ordering::SeqCst),
             _ => state.store(BUSY, Ordering::SeqCst),
         }
         if p != Phase::Idle {
@@ -722,11 +844,11 @@ fn cmd_run(config_path: PathBuf, args: &Args) -> Result<()> {
         }
     };
     let mut requests = 0;
-    while rx.recv().is_ok() {
+    while let Ok(mode) = rx.recv() {
         let flags = current.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Escape is Wayfinder's only while a request runs.
-        if let Err(e) = hotkeys.add(ESCAPE_ID, 0, ESCAPE) {
-            warn!("Esc does not cancel this request: {e:#}");
+        if !gate::watch_keys(true, on_key) {
+            warn!("Esc does not cancel this request, and no task will be done");
         }
         // Edits to the settings apply without starting again.
         let outcome = assistant
@@ -737,10 +859,8 @@ fn cmd_run(config_path: PathBuf, args: &Args) -> Result<()> {
                 }
                 uia::foreground_window()
             })
-            .and_then(|window| assistant.ask(window, &flags, &phase, Mode::Teach));
-        if let Err(e) = hotkeys.remove(ESCAPE_ID) {
-            warn!("Esc could not be let go: {e:#}");
-        }
+            .and_then(|window| assistant.ask(window, &flags, &phase, mode));
+        gate::watch_keys(false, on_key);
         print_outcome(&outcome);
         state.store(WAITING, Ordering::SeqCst);
         requests += 1;
@@ -1154,6 +1274,14 @@ mod tests {
         assert!(matches("Fill", &wanted));
         assert!(!matches("Shape fill", &wanted));
         assert!(matches("There’s no history yet. History", &wanted));
+    }
+
+    #[test]
+    fn the_gate_and_the_request_share_their_flags() {
+        let mut assistant = Assistant::new(PathBuf::new(), Config::default(), None);
+        let slot = with_gate(&mut assistant);
+        assert!(assistant.can_confirm);
+        assert!(Arc::ptr_eq(&flags_of(&slot), &current_flags().unwrap()));
     }
 
     #[test]

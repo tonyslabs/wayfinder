@@ -19,6 +19,7 @@ pub mod capture;
 pub mod clock;
 pub mod config;
 pub mod conversation;
+pub mod gate;
 pub mod gemini;
 pub mod glass;
 pub mod icon;
